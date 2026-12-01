@@ -11,6 +11,7 @@
 
 pub mod coverage;
 pub mod emit;
+pub mod explain;
 pub mod law_test;
 pub mod lock;
 pub mod mutate;
@@ -194,7 +195,10 @@ pub const BUILDER_HASH: &str = env!("RUSTY_BENDS_BUILD_HASH");
 /// the directory if needed. Only writes when the file is missing or differs, keeping
 /// mtime stable for Cargo incremental rebuilds.
 pub fn write_nat_lemmas(dir: impl AsRef<Path>) -> Result<PathBuf, String> {
-    let dir = dir.as_ref();
+    write_nat_lemmas_unexplained(dir.as_ref()).map_err(|e| explain::with_explain(&e))
+}
+
+fn write_nat_lemmas_unexplained(dir: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| {
         format!(
             "[E_NAT_LEMMAS_WRITE] Failed to create '{}': {e}",
@@ -283,7 +287,13 @@ const RERUN_ENV_VARS: &[&str] = &[
     "BENDTT",
 ];
 
+/// Runs the whole build check for `cfg`. Every error ends with an
+/// `explain: rusty-bends-laws --explain E_X` line for each error code it reports.
 pub fn run(cfg: &Config) -> Result<Option<PathBuf>, String> {
+    run_unexplained(cfg).map_err(|e| explain::with_explain(&e))
+}
+
+fn run_unexplained(cfg: &Config) -> Result<Option<PathBuf>, String> {
     println!("cargo:rerun-if-changed={}", cfg.verified_dir.display());
     println!("cargo:rerun-if-changed={}", cfg.lock_file.display());
     println!("cargo:rerun-if-changed={}", cfg.pin_file.display());
@@ -547,6 +557,7 @@ where
         checker(file, has_laws)?;
         Ok(expected)
     })
+    .map_err(|e| explain::with_explain(&e))
 }
 
 fn run_pipeline<F>(
@@ -1780,6 +1791,11 @@ law area_reaches_eight:
 
         let err = run_with_checker(&cfg, |_, _| Ok(())).expect_err("must fail on tampered law");
         assert!(err.contains("E_LAW_LOCK_TAMPERED"));
+        assert_eq!(
+            err.lines().last(),
+            Some("  explain: rusty-bends-laws --explain E_LAW_LOCK_TAMPERED"),
+            "{err}"
+        );
 
         // Even with RUSTY_BENDS_UPDATE_LAWS=1, sealing a vacuous law is blocked with E_LAW_VACUOUS
         // and the existing lock file must remain untouched.
@@ -1788,6 +1804,12 @@ law area_reaches_eight:
         let vacuous_err =
             run_with_checker(&approved_cfg, |_, _| Ok(())).expect_err("vacuous update blocked");
         assert!(vacuous_err.contains("E_LAW_VACUOUS"));
+        assert_eq!(
+            vacuous_err.lines().last(),
+            Some("  explain: rusty-bends-laws --explain E_LAW_VACUOUS"),
+            "{vacuous_err}"
+        );
+        assert_eq!(vacuous_err.matches("explain:").count(), 1, "{vacuous_err}");
         assert_eq!(fs::read_to_string(&cfg.lock_file).unwrap(), original_lock);
 
         // Updating to a non-vacuous law with RUSTY_BENDS_UPDATE_LAWS=1 succeeds and updates the lock.
@@ -2285,6 +2307,12 @@ def release_conserves_total(a, f, rel):
         assert!(err_false.contains("lhs ledger_total(ledger_release(Ledger{"));
         assert!(err_false.contains("rhs Nat.add("));
         assert!(err_false.contains("stop: the law is locked"));
+        assert!(
+            err_false
+                .lines()
+                .any(|l| l == "  explain: rusty-bends-laws --explain E_LAW_FALSE"),
+            "{err_false}"
+        );
 
         // 2. True law with an incomplete proof -> no counterexample found, reports proof failure.
         let root2 = temp_workspace("issue7_proof_only");

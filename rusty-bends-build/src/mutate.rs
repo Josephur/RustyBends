@@ -178,7 +178,7 @@ fn format_dropped_suffix(
 }
 
 fn emit_law_build_warnings(law_name: &str, build_err: &str, warnings: &mut Vec<String>) {
-    for line in build_err.lines() {
+    for line in crate::explain::with_explain(build_err).lines() {
         warnings.push(format!("RustyBends mutate [{law_name}]: {line}"));
     }
 }
@@ -5941,7 +5941,7 @@ law keep_same:
         };
         let mut warnings = Vec::new();
         emit_law_build_warnings(&law.name, &error_message, &mut warnings);
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
         for w in &warnings {
             assert!(!w.contains('\n'), "warning must not contain newline: {w:?}");
             assert!(
@@ -5955,6 +5955,10 @@ law keep_same:
             "{warnings:?}"
         );
         assert!(warnings[2].contains("rustc:"), "{warnings:?}");
+        assert!(
+            warnings[3].ends_with("]:   explain: rusty-bends-laws --explain E_MUTANT_BUILD"),
+            "{warnings:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

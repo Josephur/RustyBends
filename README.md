@@ -104,6 +104,28 @@ headers, laws and proofs). [`BEND_GUIDE.md`](BEND_GUIDE.md) is the guide to the 
 syntax and emitter conventions that RustyBends supports; read it before writing `.bend`
 code, and hand it to a coding agent working on a RustyBends project.
 
+## Error codes and `--explain`
+
+Every build failure starts with a bracketed code such as `[E_LAW_VACUOUS]` or
+`[E_LAW_LOCK_TAMPERED]` and ends with a line naming the command that explains it:
+
+```text
+  explain: rusty-bends-laws --explain E_LAW_VACUOUS
+```
+
+`rusty-bends-laws --explain <CODE>` (like `rustc --explain`; brackets and case do not
+matter) prints what the error means, the usual fix, and the shortcuts that only hide the
+problem, such as weakening a law, adding `# unchecked:`, or re-sealing a tampered law with
+`RUSTY_BENDS_UPDATE_LAWS=1` without review. `rusty-bends-laws --explain` alone lists every
+code with a one-line meaning. Run it with
+`cargo run -p rusty-bends-build --bin rusty-bends-laws -- --explain E_LAW_VACUOUS`, or install
+the binary with `cargo install --git https://github.com/Josephur/RustyBends rusty-bends-build`.
+
+If coding agents work on your project, add a line like this to its `AGENTS.md` /
+`CLAUDE.md`: *"When the build fails with an `E_...` code, run
+`rusty-bends-laws --explain <CODE>` and follow it; never weaken, delete, or re-seal a law to
+make the build pass."*
+
 ## Bundled `Nat` arithmetic lemma library (`nat_lemmas.bend`)
 
 `rusty-bends-build` bundles [`rusty-bends-build/lemmas/nat_lemmas.bend`](rusty-bends-build/lemmas/nat_lemmas.bend)
@@ -182,7 +204,7 @@ directory, with or without these variables.
 
 | Path | What |
 |---|---|
-| `rusty-bends-build/` | The build crate: proof gate (`lib.rs`), law lock & `# promise:` parser (`lock.rs`), Rust emitter (`emit.rs`), per-law test & counterexample evaluator (`law_test.rs`), mutation checker (`mutate.rs`), coverage analyzer (`coverage.rs`), bundled `Nat` lemma library (`lemmas/nat_lemmas.bend`), and CLI lister (`src/bin/rusty-bends-laws.rs`). |
+| `rusty-bends-build/` | The build crate: proof gate (`lib.rs`), law lock & `# promise:` parser (`lock.rs`), Rust emitter (`emit.rs`), per-law test & counterexample evaluator (`law_test.rs`), mutation checker (`mutate.rs`), coverage analyzer (`coverage.rs`), bundled `Nat` lemma library (`lemmas/nat_lemmas.bend`), error-code explanations (`explain.rs`), and CLI lister (`src/bin/rusty-bends-laws.rs`). |
 | `example-app/` | A minimal crate using it. |
 | `BEND_GUIDE.md` | Bend 2 + RustyBends coding guide. |
 | `src/`, `index.html`, `package.json` | **BendTT Kernel Workbench**, a browser tool (React + Vite) to parse Bend, inspect the AST and quantity erasure, trace proofs, suggest laws and preview the emitted Rust. Run it with `npm install && npm run dev`. It is an exploration aid; the build crate is the authority. |
