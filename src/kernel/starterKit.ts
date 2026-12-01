@@ -535,6 +535,22 @@ fn append_doc_field(slot: &mut Option<String>, raw: &str) {
 /// immediately above each top-level \`law <name>\` declaration. Blank or non-comment lines break
 /// the block.
 pub fn extract_law_doc_comments(source: &str) -> BTreeMap<String, LawDocs> {
+    scan_law_doc_comments(source)
+        .into_iter()
+        .map(|(name, (docs, _))| (name, docs))
+        .collect()
+}
+
+/// 1-based line of the first \`# unchecked:\` comment above each law that carries one.
+pub fn unchecked_marker_lines(source: &str) -> BTreeMap<String, usize> {
+    scan_law_doc_comments(source)
+        .into_iter()
+        .filter_map(|(name, (_, line))| line.map(|l| (name, l)))
+        .collect()
+}
+
+/// Doc fields of every top-level law, plus the 1-based line of its first \`# unchecked:\`.
+fn scan_law_doc_comments(source: &str) -> BTreeMap<String, (LawDocs, Option<usize>)> {
     let mut docs = BTreeMap::new();
     let lines: Vec<&str> = source.lines().collect();
 
@@ -574,7 +590,8 @@ pub fn extract_law_doc_comments(source: &str) -> BTreeMap<String, LawDocs> {
         let mut promise: Option<String> = None;
         let mut harm: Option<String> = None;
         let mut unchecked: Option<String> = None;
-        for &comment_line in &lines[start..idx] {
+        let mut unchecked_line: Option<usize> = None;
+        for (offset, &comment_line) in lines[start..idx].iter().enumerate() {
             let trimmed = comment_line.trim();
             let body = if let Some(rest) = trimmed.strip_prefix('#') {
                 rest.trim()
@@ -598,16 +615,20 @@ pub fn extract_law_doc_comments(source: &str) -> BTreeMap<String, LawDocs> {
                 .is_some_and(|p| p.eq_ignore_ascii_case("unchecked:"))
             {
                 append_doc_field(&mut unchecked, &body[10..]);
+                unchecked_line.get_or_insert(start + offset + 1);
             }
         }
 
         docs.insert(
             name.to_string(),
-            LawDocs {
-                promise,
-                harm,
-                unchecked,
-            },
+            (
+                LawDocs {
+                    promise,
+                    harm,
+                    unchecked,
+                },
+                unchecked_line,
+            ),
         );
     }
 
@@ -668,6 +689,9 @@ pub struct LockCheckReport {
     pub current: BTreeMap<String, CanonicalLaw>,
     pub locked_names: BTreeSet<String>,
     pub new_names: BTreeSet<String>,
+    /// Locked laws whose entry in the lock file on disk (before any update this build
+    /// writes) already records an \`# unchecked\` marker. Markers outside this set are new.
+    pub locked_unchecked: BTreeSet<String>,
     pub serialized: String,
     pub needs_write: bool,
     pub warnings: Vec<String>,
@@ -866,6 +890,7 @@ pub fn check_law_lock_with_mode(
 
     let mut locked_names = BTreeSet::new();
     let mut new_names = BTreeSet::new();
+    let mut locked_unchecked = BTreeSet::new();
     let mut locked_promises: BTreeMap<String, String> = BTreeMap::new();
     let mut update_summary = LockUpdateSummary::default();
     let serialized;
@@ -922,10 +947,10 @@ pub fn check_law_lock_with_mode(
         }
 
         for (name, law) in &current {
-            if existing
-                .get(name)
-                .is_some_and(|e| lock_entry_matches(e, law))
-            {
+            if let Some(entry) = existing.get(name).filter(|e| lock_entry_matches(e, law)) {
+                if entry.unchecked.is_some() {
+                    locked_unchecked.insert(name.clone());
+                }
                 locked_names.insert(name.clone());
             } else {
                 new_names.insert(name.clone());
@@ -1083,11 +1108,25 @@ pub fn check_law_lock_with_mode(
         current,
         locked_names,
         new_names,
+        locked_unchecked,
         serialized,
         needs_write,
         warnings,
         update_summary,
     })
+}
+
+/// Laws whose \`# unchecked:\` marker is not yet recorded in the lock on disk: an unlocked
+/// law (new, or a locked law whose statement changed) with a marker, or a locked law that
+/// gained one. Only the marker's presence counts; rewording the reason of a marker the
+/// lock already records keeps it grandfathered, since the reason text exempts nothing.
+pub fn new_unchecked_markers(report: &LockCheckReport) -> Vec<String> {
+    report
+        .current
+        .values()
+        .filter(|law| law.unchecked.is_some() && !report.locked_unchecked.contains(&law.name))
+        .map(|law| law.name.clone())
+        .collect()
 }
 
 /// Persists \`report.serialized\` to \`lock_file\`.
@@ -1247,6 +1286,44 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn new_unchecked_markers_compare_against_the_lock_on_disk() {
+        let dir = tmp_dir("new_markers");
+        let file = dir.join("core.bend");
+        let lock = dir.join("rusty-bends.lock");
+        let src = "# promise: p\\n# unchecked: old reason\\nlaw kept:\\n  {f(1n) == 1n : Nat}\\n\\n# promise: q\\nlaw plain:\\n  {f(2n) == 2n : Nat}\\n";
+        fs::write(&file, src).unwrap();
+        let first = check_law_lock(&lock, std::slice::from_ref(&file), false).unwrap();
+        assert_eq!(new_unchecked_markers(&first), vec!["kept".to_string()]);
+        assert_eq!(unchecked_marker_lines(src).get("kept"), Some(&2));
+        write_law_lock(&lock, &first).unwrap();
+
+        // Recorded marker (even reworded) is grandfathered; a gained marker is new.
+        let edited = src
+            .replace("old reason", "new reason")
+            .replace("# promise: q\\n", "# promise: q\\n# unchecked: gained\\n");
+        fs::write(&file, &edited).unwrap();
+        let report = check_law_lock(&lock, std::slice::from_ref(&file), false).unwrap();
+        assert_eq!(report.locked_unchecked, ["kept".to_string()].into());
+        assert_eq!(new_unchecked_markers(&report), vec!["plain".to_string()]);
+        assert_eq!(unchecked_marker_lines(&edited).get("plain"), Some(&7));
+
+        // Re-accepting a changed statement in the same build does not keep the old
+        // exemption: the marker now covers a different law.
+        fs::write(&file, edited.replace("f(1n) == 1n", "f(1n) == 1n || True")).unwrap();
+        let reaccepted = check_law_lock_with_mode(
+            &lock,
+            std::slice::from_ref(&file),
+            &LockUpdateMode::Named(["kept".to_string()].into()),
+        )
+        .unwrap();
+        assert_eq!(
+            new_unchecked_markers(&reaccepted),
+            vec!["kept".to_string(), "plain".to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6390,6 +6467,29 @@ impl VerdictMode {
     }
 }
 
+/// \`RUSTY_BENDS_MAX_UNCHECKED\`: how many new \`# unchecked:\` markers a build accepts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UncheckedLimit {
+    /// Unset or empty: no limit.
+    Unlimited,
+    /// Fail with \`[E_UNCHECKED_LIMIT]\` when more than this many new markers appear.
+    Max(usize),
+    /// Set to something that is not a whole number: no limit, and the build warns.
+    Invalid(String),
+}
+
+impl UncheckedLimit {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            None | Some("") => Self::Unlimited,
+            Some(v) => v
+                .parse::<usize>()
+                .map(Self::Max)
+                .unwrap_or_else(|_| Self::Invalid(v.to_string())),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub verified_dir: PathBuf,
@@ -6418,6 +6518,14 @@ pub struct Config {
     /// \`RUSTY_BENDS_NO_CACHE=1\`: bypass the incremental build cache in \`OUT_DIR\`
     /// and re-run verification and code generation.
     pub no_cache: bool,
+    /// \`RUSTY_BENDS_UPDATE_LAWS\` is set to a non-empty value (even one that updates
+    /// nothing), recorded so \`forbid_update\` can refuse it.
+    pub update_requested: bool,
+    /// \`RUSTY_BENDS_FORBID_UPDATE=1\`: fail with \`[E_LAW_UPDATE_FORBIDDEN]\` whenever a lock
+    /// update is requested, so CI can never seal or re-accept laws on its own.
+    pub forbid_update: bool,
+    /// \`RUSTY_BENDS_MAX_UNCHECKED=N\`: cap on \`# unchecked:\` markers not yet in the lock.
+    pub max_unchecked: UncheckedLimit,
 }
 
 impl Default for Config {
@@ -6443,9 +6551,17 @@ impl Default for Config {
         let list_coverage = env_flag("RUSTY_BENDS_LIST_COVERAGE");
         let no_cache = env_flag("RUSTY_BENDS_NO_CACHE");
         let crate_root = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
-        let lock_update = env::var("RUSTY_BENDS_UPDATE_LAWS")
-            .map(|v| LockUpdateMode::parse(&v))
+        let update_laws_raw = env::var("RUSTY_BENDS_UPDATE_LAWS").ok();
+        let update_requested = update_laws_raw
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty());
+        let lock_update = update_laws_raw
+            .as_deref()
+            .map(LockUpdateMode::parse)
             .unwrap_or(LockUpdateMode::None);
+        let forbid_update = env_flag("RUSTY_BENDS_FORBID_UPDATE");
+        let max_unchecked =
+            UncheckedLimit::parse(env::var("RUSTY_BENDS_MAX_UNCHECKED").ok().as_deref());
         let allow_lock_update = lock_update == LockUpdateMode::All;
         Self {
             verified_dir: PathBuf::from("verified"),
@@ -6472,6 +6588,9 @@ impl Default for Config {
             list_coverage,
             crate_root,
             no_cache,
+            update_requested,
+            forbid_update,
+            max_unchecked,
         }
     }
 }
@@ -6569,22 +6688,32 @@ fn run_or_fail(cfg: &Config) {
     }
 }
 
+/// Every environment variable that changes what a build checks or prints; each one is
+/// declared with \`cargo:rerun-if-env-changed\` so Cargo reruns the build script when it changes.
+const RERUN_ENV_VARS: &[&str] = &[
+    "RUSTY_BENDS_UPDATE_LAWS",
+    "RUSTY_BENDS_MUTATE",
+    "RUSTY_BENDS_LIST_LAWS",
+    "RUSTY_BENDS_LIST_PANICS",
+    "RUSTY_BENDS_LIST_COVERAGE",
+    "RUSTY_BENDS_NO_CACHE",
+    "RUSTY_BENDS_FORBID_UPDATE",
+    "RUSTY_BENDS_MAX_UNCHECKED",
+    "BEND_BIN",
+    "BEND_PIN_VERSION",
+    "BEND_CHECK_FLAG",
+    "BEND_VERDICT_FLAG",
+    "BEND_VERDICT",
+    "BENDTT",
+];
+
 pub fn run(cfg: &Config) -> Result<Option<PathBuf>, String> {
     println!("cargo:rerun-if-changed={}", cfg.verified_dir.display());
     println!("cargo:rerun-if-changed={}", cfg.lock_file.display());
     println!("cargo:rerun-if-changed={}", cfg.pin_file.display());
-    println!("cargo:rerun-if-env-changed=RUSTY_BENDS_UPDATE_LAWS");
-    println!("cargo:rerun-if-env-changed=RUSTY_BENDS_MUTATE");
-    println!("cargo:rerun-if-env-changed=RUSTY_BENDS_LIST_LAWS");
-    println!("cargo:rerun-if-env-changed=RUSTY_BENDS_LIST_PANICS");
-    println!("cargo:rerun-if-env-changed=RUSTY_BENDS_LIST_COVERAGE");
-    println!("cargo:rerun-if-env-changed=RUSTY_BENDS_NO_CACHE");
-    println!("cargo:rerun-if-env-changed=BEND_BIN");
-    println!("cargo:rerun-if-env-changed=BEND_PIN_VERSION");
-    println!("cargo:rerun-if-env-changed=BEND_CHECK_FLAG");
-    println!("cargo:rerun-if-env-changed=BEND_VERDICT_FLAG");
-    println!("cargo:rerun-if-env-changed=BEND_VERDICT");
-    println!("cargo:rerun-if-env-changed=BENDTT");
+    for var in RERUN_ENV_VARS {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
 
     // Verify Bend CLI version pin if bend.pin or BEND_PIN_VERSION is configured,
     // and capture the active Bend version so upgrades invalidate the build cache.
@@ -6770,6 +6899,60 @@ fn format_cache_stamp(
     )
 }
 
+/// \`[E_LAW_UPDATE_FORBIDDEN]\`: \`RUSTY_BENDS_FORBID_UPDATE\` refuses any requested lock update.
+fn check_update_forbidden(cfg: &Config, effective: &LockUpdateMode) -> Result<(), String> {
+    if !cfg.forbid_update || (!cfg.update_requested && *effective == LockUpdateMode::None) {
+        return Ok(());
+    }
+    Err("[E_LAW_UPDATE_FORBIDDEN] RUSTY_BENDS_UPDATE_LAWS is set, but RUSTY_BENDS_FORBID_UPDATE=1 forbids this build from sealing, re-accepting, removing, or rewording laws in the lock. Nothing was written.\\nHint: unset RUSTY_BENDS_UPDATE_LAWS here. Update rusty-bends.lock locally (RUSTY_BENDS_UPDATE_LAWS=<name> cargo check), commit it, and have a human review the lock diff.".to_string())
+}
+
+fn unchecked_limit_warning(limit: &UncheckedLimit) -> Option<String> {
+    match limit {
+        UncheckedLimit::Invalid(raw) => Some(format!(
+            "RustyBends: RUSTY_BENDS_MAX_UNCHECKED='{raw}' is not a whole number; no limit on new '# unchecked:' markers is applied. Set it to 0 or a positive count."
+        )),
+        UncheckedLimit::Unlimited | UncheckedLimit::Max(_) => None,
+    }
+}
+
+/// \`[E_UNCHECKED_LIMIT]\`: more new \`# unchecked:\` markers than \`RUSTY_BENDS_MAX_UNCHECKED\`
+/// allows. Markers already recorded in the lock on disk are grandfathered.
+fn check_unchecked_limit(
+    cfg: &Config,
+    report: &lock::LockCheckReport,
+    bend_files: &[PathBuf],
+) -> Result<(), String> {
+    let UncheckedLimit::Max(limit) = cfg.max_unchecked else {
+        return Ok(());
+    };
+    let fresh = lock::new_unchecked_markers(report);
+    if fresh.len() <= limit {
+        return Ok(());
+    }
+    let mut sites: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for file in bend_files {
+        let text = fs::read_to_string(file).map_err(|e| e.to_string())?;
+        for (name, line) in lock::unchecked_marker_lines(&text) {
+            sites
+                .entry(name)
+                .or_insert_with(|| format!("{}:{line}", file.display()));
+        }
+    }
+    let listing = fresh
+        .iter()
+        .map(|name| match sites.get(name) {
+            Some(site) => format!("  {name} at {site}"),
+            None => format!("  {name}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\\n");
+    Err(format!(
+        "[E_UNCHECKED_LIMIT] {} new '# unchecked:' marker(s), but RUSTY_BENDS_MAX_UNCHECKED={limit} allows {limit}:\\n{listing}\\nHint: each marker exempts a law from the mutation check. Rewrite the law in a mutation-checkable form and drop the marker, or have a human accept it locally (RUSTY_BENDS_UPDATE_LAWS=<name>, or =comments for a law that is already locked) and review the rusty-bends.lock diff. Markers already recorded in the lock do not count.",
+        fresh.len()
+    ))
+}
+
 fn is_bend_cli_invocation_error(err: &str) -> bool {
     err.starts_with("[E_BEND_MISSING]")
         || is_missing_lean_error(err)
@@ -6818,6 +7001,13 @@ fn run_pipeline_with_builder<F>(
 where
     F: FnMut(&Path, bool) -> Result<VerdictApplied, String>,
 {
+    // RUSTY_BENDS_FORBID_UPDATE refuses before the lock is read, cached, or written.
+    let effective_lock_mode = cfg.effective_lock_update();
+    check_update_forbidden(cfg, &effective_lock_mode)?;
+    if let Some(warning) = unchecked_limit_warning(&cfg.max_unchecked) {
+        emit_cargo_warning(&warning);
+    }
+
     if !cfg.verified_dir.exists() {
         return Err(format!(
             "[E_NO_VERIFIED_DIR] Directory '{}' does not exist. Create verified/ with .bend files.",
@@ -6852,10 +7042,13 @@ where
     let pre_locked_laws = lock::read_locked_law_names(&cfg.lock_file);
 
     // 1. Check AST/token-canonical LAWS lock (defer writing until Bend & mutation checks pass)
-    let effective_lock_mode = cfg.effective_lock_update();
     let lock_report =
         lock::check_law_lock_with_mode(&cfg.lock_file, &bend_files, &effective_lock_mode)?;
     let law_count = lock_report.current.len();
+
+    // New \`# unchecked:\` markers are counted against the lock on disk on every build,
+    // before the cache check, so a cached pass never outlives a tighter limit.
+    check_unchecked_limit(cfg, &lock_report, &bend_files)?;
 
     for w in &lock_report.warnings {
         emit_cargo_warning(w);
@@ -7704,7 +7897,248 @@ mod tests {
             list_coverage: false,
             crate_root: Some(root.to_path_buf()),
             no_cache: false,
+            update_requested: false,
+            forbid_update: false,
+            max_unchecked: UncheckedLimit::Unlimited,
         }
+    }
+
+    /// A checkable law and an existential law that needs an \`# unchecked:\` marker.
+    const AREA_SRC: &str = r#"import Base
+
+def area(+w: Nat, +h: Nat) -> Nat:
+  Nat.mul(w, h)
+
+# promise: a two by three plot has area six
+law fits_area_limit:
+  {area(2n, 3n) == 6n : Nat}
+
+# promise: some width reaches area twelve at height three
+# unchecked: the witness is proved by Bend, not sampled
+law area_reaches_twelve:
+  exs w: Nat
+  {area(w, 3n) == 12n : Nat}
+"#;
+
+    /// A second existential law, added after the lock was sealed.
+    const EXTRA_LAW_SRC: &str = r#"
+# promise: some width reaches area eight at height two
+# unchecked: the witness is proved by Bend, not sampled
+law area_reaches_eight:
+  exs d: Nat
+  {area(d, 2n) == 8n : Nat}
+"#;
+
+    #[test]
+    fn rerun_directives_cover_the_ci_limit_variables() {
+        for var in ["RUSTY_BENDS_FORBID_UPDATE", "RUSTY_BENDS_MAX_UNCHECKED"] {
+            assert!(RERUN_ENV_VARS.contains(&var), "{var} missing");
+        }
+    }
+
+    #[test]
+    fn forbid_update_refuses_any_lock_update_and_is_inert_alone() {
+        let root = temp_workspace("forbid_update");
+        let core = root.join("verified/core.bend");
+        fs::write(&core, AREA_SRC).unwrap();
+
+        // Alone, the flag changes nothing.
+        let mut cfg = make_cfg(&root);
+        cfg.forbid_update = true;
+        run_with_checker(&cfg, |_, _| Ok(())).expect("forbid alone passes");
+        let sealed = fs::read_to_string(&cfg.lock_file).unwrap();
+
+        // Any requested update fails before writing, whatever its mode.
+        fs::write(&core, format!("{AREA_SRC}{EXTRA_LAW_SRC}")).unwrap();
+        let requests = [
+            (LockUpdateMode::All, true),
+            (LockUpdateMode::CommentsOnly, true),
+            (
+                LockUpdateMode::Named(["area_reaches_eight".to_string()].into()),
+                true,
+            ),
+            // RUSTY_BENDS_UPDATE_LAWS=0 updates nothing, but is still set.
+            (LockUpdateMode::None, true),
+            // A caller that sets the mode directly without the env var.
+            (LockUpdateMode::All, false),
+        ];
+        for (mode, requested) in requests {
+            let mut upd = make_cfg(&root);
+            upd.forbid_update = true;
+            upd.lock_update = mode.clone();
+            upd.update_requested = requested;
+            let err = run_with_checker(&upd, |_, _| Ok(())).expect_err("update must be refused");
+            assert!(
+                err.starts_with("[E_LAW_UPDATE_FORBIDDEN]"),
+                "{mode:?}: {err}"
+            );
+            assert!(err.contains("RUSTY_BENDS_UPDATE_LAWS"), "{err}");
+            assert!(err.contains("RUSTY_BENDS_FORBID_UPDATE"), "{err}");
+            assert!(err.contains("review"), "{err}");
+            assert_eq!(fs::read_to_string(&cfg.lock_file).unwrap(), sealed);
+        }
+
+        // The legacy allow_lock_update switch is refused too.
+        let mut legacy = make_cfg(&root);
+        legacy.forbid_update = true;
+        legacy.allow_lock_update = true;
+        let err = run_with_checker(&legacy, |_, _| Ok(())).expect_err("legacy update refused");
+        assert!(err.contains("E_LAW_UPDATE_FORBIDDEN"), "{err}");
+
+        // Without the flag the same update goes through.
+        let mut ok = make_cfg(&root);
+        ok.lock_update = LockUpdateMode::Named(["area_reaches_eight".to_string()].into());
+        ok.update_requested = true;
+        run_with_checker(&ok, |_, _| Ok(())).expect("update allowed without forbid");
+        assert!(fs::read_to_string(&cfg.lock_file)
+            .unwrap()
+            .contains("area_reaches_eight"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unchecked_limit_counts_only_markers_missing_from_the_lock() {
+        let root = temp_workspace("unchecked_limit");
+        let core = root.join("verified/core.bend");
+        fs::write(&core, AREA_SRC).unwrap();
+        let with_limit = |limit: usize| {
+            let mut cfg = make_cfg(&root);
+            cfg.max_unchecked = UncheckedLimit::Max(limit);
+            cfg
+        };
+
+        // Before any lock exists, every marker is new.
+        let err = run_with_checker(&with_limit(0), |_, _| Ok(())).expect_err("unlocked marker");
+        assert!(err.starts_with("[E_UNCHECKED_LIMIT]"), "{err}");
+        assert!(err.contains("area_reaches_twelve"), "{err}");
+
+        // Seal the lock; its marker is now grandfathered under a limit of 0.
+        run_with_checker(&make_cfg(&root), |_, _| Ok(())).expect("seal");
+        assert!(fs::read_to_string(root.join("rusty-bends.lock"))
+            .unwrap()
+            .contains("# unchecked area_reaches_twelve:"));
+        run_with_checker(&with_limit(0), |_, _| Ok(())).expect("grandfathered marker passes");
+
+        // Rewording a recorded marker's reason keeps it grandfathered.
+        let reworded = AREA_SRC.replace(
+            "# unchecked: the witness is proved by Bend, not sampled",
+            "# unchecked: Bend proves the witness; sampling cannot find it",
+        );
+        fs::write(&core, &reworded).unwrap();
+        run_with_checker(&with_limit(0), |_, _| Ok(())).expect("reworded marker passes");
+
+        // One new law with a marker: limit 0 fails and names it at file:line, limit 1 passes.
+        let grown = format!("{reworded}{EXTRA_LAW_SRC}");
+        fs::write(&core, &grown).unwrap();
+        let marker_line = grown
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.starts_with("# unchecked:"))
+            .map(|(i, _)| i + 1)
+            .last()
+            .unwrap();
+        let err = run_with_checker(&with_limit(0), |_, _| Ok(())).expect_err("new marker fails");
+        assert!(err.starts_with("[E_UNCHECKED_LIMIT] 1 new"), "{err}");
+        assert!(err.contains("RUSTY_BENDS_MAX_UNCHECKED=0"), "{err}");
+        assert!(
+            err.contains(&format!(
+                "area_reaches_eight at {}:{marker_line}",
+                core.display()
+            )),
+            "{err}"
+        );
+        assert!(!err.contains("area_reaches_twelve"), "grandfathered: {err}");
+        run_with_checker(&with_limit(1), |_, _| Ok(())).expect("one new marker within limit");
+
+        // Requesting a lock update in the same build does not launder the marker: the
+        // count is taken against the lock on disk, before anything is written.
+        let mut laundering = with_limit(0);
+        laundering.allow_lock_update = true;
+        let err = run_with_checker(&laundering, |_, _| Ok(())).expect_err("no laundering");
+        assert!(err.contains("area_reaches_eight"), "{err}");
+        assert!(!fs::read_to_string(root.join("rusty-bends.lock"))
+            .unwrap()
+            .contains("area_reaches_eight"));
+
+        // A locked law that gains a marker counts as new.
+        let gained = grown.replace(
+            "# promise: a two by three plot has area six\\n",
+            "# promise: a two by three plot has area six\\n# unchecked: added later\\n",
+        );
+        fs::write(&core, &gained).unwrap();
+        let err = run_with_checker(&with_limit(1), |_, _| Ok(())).expect_err("gained marker");
+        assert!(err.starts_with("[E_UNCHECKED_LIMIT] 2 new"), "{err}");
+        assert!(err.contains("fits_area_limit at"), "{err}");
+        assert!(err.contains("area_reaches_eight at"), "{err}");
+
+        // An unparsable limit applies no limit.
+        let mut invalid = make_cfg(&root);
+        invalid.max_unchecked = UncheckedLimit::parse(Some("none"));
+        run_with_checker(&invalid, |_, _| Ok(())).expect("unparsable limit is no limit");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unchecked_limit_parses_and_warns_on_garbage() {
+        assert_eq!(UncheckedLimit::parse(None), UncheckedLimit::Unlimited);
+        assert_eq!(UncheckedLimit::parse(Some("  ")), UncheckedLimit::Unlimited);
+        assert_eq!(UncheckedLimit::parse(Some(" 0 ")), UncheckedLimit::Max(0));
+        assert_eq!(UncheckedLimit::parse(Some("3")), UncheckedLimit::Max(3));
+        for raw in ["-1", "two", "1.5"] {
+            let limit = UncheckedLimit::parse(Some(raw));
+            assert_eq!(limit, UncheckedLimit::Invalid(raw.to_string()));
+            let warning = unchecked_limit_warning(&limit).expect("warns");
+            assert!(warning.contains(&format!("RUSTY_BENDS_MAX_UNCHECKED='{raw}'")));
+            assert!(warning.contains("no limit"), "{warning}");
+        }
+        assert!(unchecked_limit_warning(&UncheckedLimit::Max(0)).is_none());
+        assert!(unchecked_limit_warning(&UncheckedLimit::Unlimited).is_none());
+    }
+
+    #[test]
+    fn tightening_the_unchecked_limit_misses_the_cache() {
+        let root = temp_workspace("unchecked_limit_cache");
+        let core = root.join("verified/core.bend");
+        fs::write(&core, AREA_SRC).unwrap();
+        run_with_checker(&make_cfg(&root), |_, _| Ok(())).expect("seal");
+
+        // The locked, checkable law gains a marker: still a locked law, so the
+        // source-hash cache can serve the next build.
+        fs::write(
+            &core,
+            AREA_SRC.replace(
+                "# promise: a two by three plot has area six\\n",
+                "# promise: a two by three plot has area six\\n# unchecked: added later\\n",
+            ),
+        )
+        .unwrap();
+        let mut calls = 0usize;
+        run_with_checker(&make_cfg(&root), |_, _| {
+            calls += 1;
+            Ok(())
+        })
+        .expect("no limit passes");
+        assert_eq!(calls, 1);
+
+        let mut loose = make_cfg(&root);
+        loose.max_unchecked = UncheckedLimit::Max(1);
+        run_with_checker(&loose, |_, _| {
+            calls += 1;
+            Ok(())
+        })
+        .expect("within limit");
+        assert_eq!(calls, 1, "a limit that is met keeps the cache hit");
+
+        let mut strict = make_cfg(&root);
+        strict.max_unchecked = UncheckedLimit::Max(0);
+        let err = run_with_checker(&strict, |_, _| {
+            calls += 1;
+            Ok(())
+        })
+        .expect_err("a cached pass must not outlive a tighter limit");
+        assert!(err.contains("E_UNCHECKED_LIMIT"), "{err}");
+        assert!(err.contains("fits_area_limit"), "{err}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
