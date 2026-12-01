@@ -179,6 +179,22 @@ fn append_doc_field(slot: &mut Option<String>, raw: &str) {
 /// immediately above each top-level `law <name>` declaration. Blank or non-comment lines break
 /// the block.
 pub fn extract_law_doc_comments(source: &str) -> BTreeMap<String, LawDocs> {
+    scan_law_doc_comments(source)
+        .into_iter()
+        .map(|(name, (docs, _))| (name, docs))
+        .collect()
+}
+
+/// 1-based line of the first `# unchecked:` comment above each law that carries one.
+pub fn unchecked_marker_lines(source: &str) -> BTreeMap<String, usize> {
+    scan_law_doc_comments(source)
+        .into_iter()
+        .filter_map(|(name, (_, line))| line.map(|l| (name, l)))
+        .collect()
+}
+
+/// Doc fields of every top-level law, plus the 1-based line of its first `# unchecked:`.
+fn scan_law_doc_comments(source: &str) -> BTreeMap<String, (LawDocs, Option<usize>)> {
     let mut docs = BTreeMap::new();
     let lines: Vec<&str> = source.lines().collect();
 
@@ -218,7 +234,8 @@ pub fn extract_law_doc_comments(source: &str) -> BTreeMap<String, LawDocs> {
         let mut promise: Option<String> = None;
         let mut harm: Option<String> = None;
         let mut unchecked: Option<String> = None;
-        for &comment_line in &lines[start..idx] {
+        let mut unchecked_line: Option<usize> = None;
+        for (offset, &comment_line) in lines[start..idx].iter().enumerate() {
             let trimmed = comment_line.trim();
             let body = if let Some(rest) = trimmed.strip_prefix('#') {
                 rest.trim()
@@ -242,16 +259,20 @@ pub fn extract_law_doc_comments(source: &str) -> BTreeMap<String, LawDocs> {
                 .is_some_and(|p| p.eq_ignore_ascii_case("unchecked:"))
             {
                 append_doc_field(&mut unchecked, &body[10..]);
+                unchecked_line.get_or_insert(start + offset + 1);
             }
         }
 
         docs.insert(
             name.to_string(),
-            LawDocs {
-                promise,
-                harm,
-                unchecked,
-            },
+            (
+                LawDocs {
+                    promise,
+                    harm,
+                    unchecked,
+                },
+                unchecked_line,
+            ),
         );
     }
 
@@ -312,6 +333,9 @@ pub struct LockCheckReport {
     pub current: BTreeMap<String, CanonicalLaw>,
     pub locked_names: BTreeSet<String>,
     pub new_names: BTreeSet<String>,
+    /// Locked laws whose entry in the lock file on disk (before any update this build
+    /// writes) already records an `# unchecked` marker. Markers outside this set are new.
+    pub locked_unchecked: BTreeSet<String>,
     pub serialized: String,
     pub needs_write: bool,
     pub warnings: Vec<String>,
@@ -510,6 +534,7 @@ pub fn check_law_lock_with_mode(
 
     let mut locked_names = BTreeSet::new();
     let mut new_names = BTreeSet::new();
+    let mut locked_unchecked = BTreeSet::new();
     let mut locked_promises: BTreeMap<String, String> = BTreeMap::new();
     let mut update_summary = LockUpdateSummary::default();
     let serialized;
@@ -566,10 +591,10 @@ pub fn check_law_lock_with_mode(
         }
 
         for (name, law) in &current {
-            if existing
-                .get(name)
-                .is_some_and(|e| lock_entry_matches(e, law))
-            {
+            if let Some(entry) = existing.get(name).filter(|e| lock_entry_matches(e, law)) {
+                if entry.unchecked.is_some() {
+                    locked_unchecked.insert(name.clone());
+                }
                 locked_names.insert(name.clone());
             } else {
                 new_names.insert(name.clone());
@@ -727,11 +752,25 @@ pub fn check_law_lock_with_mode(
         current,
         locked_names,
         new_names,
+        locked_unchecked,
         serialized,
         needs_write,
         warnings,
         update_summary,
     })
+}
+
+/// Laws whose `# unchecked:` marker is not yet recorded in the lock on disk: an unlocked
+/// law (new, or a locked law whose statement changed) with a marker, or a locked law that
+/// gained one. Only the marker's presence counts; rewording the reason of a marker the
+/// lock already records keeps it grandfathered, since the reason text exempts nothing.
+pub fn new_unchecked_markers(report: &LockCheckReport) -> Vec<String> {
+    report
+        .current
+        .values()
+        .filter(|law| law.unchecked.is_some() && !report.locked_unchecked.contains(&law.name))
+        .map(|law| law.name.clone())
+        .collect()
 }
 
 /// Persists `report.serialized` to `lock_file`.
@@ -891,6 +930,44 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn new_unchecked_markers_compare_against_the_lock_on_disk() {
+        let dir = tmp_dir("new_markers");
+        let file = dir.join("core.bend");
+        let lock = dir.join("rusty-bends.lock");
+        let src = "# promise: p\n# unchecked: old reason\nlaw kept:\n  {f(1n) == 1n : Nat}\n\n# promise: q\nlaw plain:\n  {f(2n) == 2n : Nat}\n";
+        fs::write(&file, src).unwrap();
+        let first = check_law_lock(&lock, std::slice::from_ref(&file), false).unwrap();
+        assert_eq!(new_unchecked_markers(&first), vec!["kept".to_string()]);
+        assert_eq!(unchecked_marker_lines(src).get("kept"), Some(&2));
+        write_law_lock(&lock, &first).unwrap();
+
+        // Recorded marker (even reworded) is grandfathered; a gained marker is new.
+        let edited = src
+            .replace("old reason", "new reason")
+            .replace("# promise: q\n", "# promise: q\n# unchecked: gained\n");
+        fs::write(&file, &edited).unwrap();
+        let report = check_law_lock(&lock, std::slice::from_ref(&file), false).unwrap();
+        assert_eq!(report.locked_unchecked, ["kept".to_string()].into());
+        assert_eq!(new_unchecked_markers(&report), vec!["plain".to_string()]);
+        assert_eq!(unchecked_marker_lines(&edited).get("plain"), Some(&7));
+
+        // Re-accepting a changed statement in the same build does not keep the old
+        // exemption: the marker now covers a different law.
+        fs::write(&file, edited.replace("f(1n) == 1n", "f(1n) == 1n || True")).unwrap();
+        let reaccepted = check_law_lock_with_mode(
+            &lock,
+            std::slice::from_ref(&file),
+            &LockUpdateMode::Named(["kept".to_string()].into()),
+        )
+        .unwrap();
+        assert_eq!(
+            new_unchecked_markers(&reaccepted),
+            vec!["kept".to_string(), "plain".to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
