@@ -10,11 +10,13 @@
 //! }
 
 pub mod coverage;
+pub mod diagnostics;
 pub mod emit;
 pub mod law_test;
 pub mod lock;
 pub mod mutate;
 
+pub use diagnostics::DiagnosticsMode;
 pub use lock::LockUpdateMode;
 pub use mutate::MutateMode;
 
@@ -22,6 +24,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use diagnostics::Diagnostic;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerdictMode {
@@ -71,6 +75,9 @@ pub struct Config {
     /// `RUSTY_BENDS_NO_CACHE=1`: bypass the incremental build cache in `OUT_DIR`
     /// and re-run verification and code generation.
     pub no_cache: bool,
+    /// `RUSTY_BENDS_DIAGNOSTICS=json`: also write every error and warning to
+    /// `OUT_DIR/rusty-bends-diagnostics.jsonl` (see [`diagnostics`]).
+    pub diagnostics: DiagnosticsMode,
 }
 
 impl Default for Config {
@@ -100,6 +107,9 @@ impl Default for Config {
             .map(|v| LockUpdateMode::parse(&v))
             .unwrap_or(LockUpdateMode::None);
         let allow_lock_update = lock_update == LockUpdateMode::All;
+        let diagnostics = env::var("RUSTY_BENDS_DIAGNOSTICS")
+            .map(|v| DiagnosticsMode::parse(&v))
+            .unwrap_or_default();
         Self {
             verified_dir: PathBuf::from("verified"),
             bend_bin: resolve_bend_bin(
@@ -125,6 +135,7 @@ impl Default for Config {
             list_coverage,
             crate_root,
             no_cache,
+            diagnostics,
         }
     }
 }
@@ -223,6 +234,23 @@ fn run_or_fail(cfg: &Config) {
 }
 
 pub fn run(cfg: &Config) -> Result<Option<PathBuf>, String> {
+    collect_diagnostics(cfg, || run_with_bend_cli(cfg))
+}
+
+/// Runs `body` under the `RUSTY_BENDS_DIAGNOSTICS` collector of `cfg`.
+fn collect_diagnostics<T>(
+    cfg: &Config,
+    body: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    diagnostics::collect(
+        cfg.diagnostics,
+        &cfg.out_dir,
+        cfg.crate_root.as_deref(),
+        body,
+    )
+}
+
+fn run_with_bend_cli(cfg: &Config) -> Result<Option<PathBuf>, String> {
     println!("cargo:rerun-if-changed={}", cfg.verified_dir.display());
     println!("cargo:rerun-if-changed={}", cfg.lock_file.display());
     println!("cargo:rerun-if-changed={}", cfg.pin_file.display());
@@ -232,6 +260,7 @@ pub fn run(cfg: &Config) -> Result<Option<PathBuf>, String> {
     println!("cargo:rerun-if-env-changed=RUSTY_BENDS_LIST_PANICS");
     println!("cargo:rerun-if-env-changed=RUSTY_BENDS_LIST_COVERAGE");
     println!("cargo:rerun-if-env-changed=RUSTY_BENDS_NO_CACHE");
+    println!("cargo:rerun-if-env-changed=RUSTY_BENDS_DIAGNOSTICS");
     println!("cargo:rerun-if-env-changed=BEND_BIN");
     println!("cargo:rerun-if-env-changed=BEND_PIN_VERSION");
     println!("cargo:rerun-if-env-changed=BEND_CHECK_FLAG");
@@ -466,6 +495,27 @@ fn run_pipeline_with_builder<F>(
     bend_version: Option<&str>,
     builder_hash: &str,
     verdict_runtime_available: bool,
+    checker: F,
+) -> Result<Option<PathBuf>, String>
+where
+    F: FnMut(&Path, bool) -> Result<VerdictApplied, String>,
+{
+    collect_diagnostics(cfg, || {
+        pipeline_steps(
+            cfg,
+            bend_version,
+            builder_hash,
+            verdict_runtime_available,
+            checker,
+        )
+    })
+}
+
+fn pipeline_steps<F>(
+    cfg: &Config,
+    bend_version: Option<&str>,
+    builder_hash: &str,
+    verdict_runtime_available: bool,
     mut checker: F,
 ) -> Result<Option<PathBuf>, String>
 where
@@ -481,6 +531,7 @@ where
     let mut bend_files = Vec::new();
     collect_bend_files(&cfg.verified_dir, &mut bend_files)?;
     bend_files.sort();
+    diagnostics::set_sources(&bend_files);
 
     if bend_files.is_empty() {
         return Err(format!(
@@ -544,6 +595,21 @@ where
         && !cfg.list_panics
         && !cfg.list_coverage
     {
+        if expected_verdict == VerdictApplied::Skipped && diagnostics::is_active() {
+            // The cached build skipped --verdict; its warnings belong in this run's file too.
+            for file in &bend_files {
+                let text = fs::read_to_string(file).map_err(|e| e.to_string())?;
+                if file_has_laws(file, &text) {
+                    diagnostics::warn(
+                        Diagnostic::warning(
+                            diagnostics::W_VERDICT_SKIPPED,
+                            &verdict_skipped_no_lean_message(file),
+                        )
+                        .with_file(file),
+                    );
+                }
+            }
+        }
         return Ok(if cfg.emit_rust {
             Some(verified_rs)
         } else {
@@ -559,6 +625,12 @@ where
     for file in &bend_files {
         let text = fs::read_to_string(file).map_err(|e| e.to_string())?;
         if let Some(bad) = find_unchecked_defs(&text).first() {
+            diagnostics::note_error(
+                Diagnostic::detail("E_UNCHECKED_DEF")
+                    .with_file(file)
+                    .with_line(bad.line)
+                    .with_function(&bad.name),
+            );
             return Err(format!(
                 "[E_UNCHECKED_DEF] {}:{}: def '{}' is {} — Bend trusts its type without checking its code, so it cannot be part of a verified build.\nHint: move it out of '{}' or give it a checked body.",
                 file.display(),
@@ -576,14 +648,7 @@ where
 
     let mut saw_verdict_skipped = false;
     for (file, text) in &file_sources {
-        let is_laws_file = file
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.eq_ignore_ascii_case("LAWS.bend"))
-            .unwrap_or(false);
-        let has_laws = is_laws_file
-            || !lock::extract_laws_from_source(text).is_empty()
-            || has_equality_lemma(text);
+        let has_laws = file_has_laws(file, text);
 
         match checker(file, has_laws) {
             Ok(VerdictApplied::Skipped) => {
@@ -591,6 +656,7 @@ where
             }
             Ok(VerdictApplied::Ran | VerdictApplied::Off) => {}
             Err(err) => {
+                note_checker_error(file, text, &err);
                 if !is_bend_cli_invocation_error(&err) {
                     let file_laws = law_test::parse_laws(text);
                     if !file_laws.is_empty() {
@@ -605,6 +671,7 @@ where
                             &target_names,
                             &cfg.out_dir,
                         ) {
+                            note_counterexamples(&outcomes);
                             let diagnosis = law_test::format_counterexample_diagnosis(
                                 &outcomes,
                                 &pre_locked_laws,
@@ -706,23 +773,87 @@ fn verify_with_bend_cli(
         }
         VerdictMode::Auto => {
             if !has_verdict_runtime() {
-                println!(
-                    "cargo:warning=RustyBends: {} passed --check-only; skipping optional --verdict Lean cross-check (install Lean/elan or set BEND_VERDICT=require in CI).",
-                    file.display()
+                let msg = verdict_skipped_no_lean_message(file);
+                println!("cargo:warning={msg}");
+                diagnostics::warn(
+                    Diagnostic::warning(diagnostics::W_VERDICT_SKIPPED, &msg).with_file(file),
                 );
                 return Ok(VerdictApplied::Skipped);
             }
             match run_bend_step(&cfg.bend_bin, &cfg.verdict_flag, file) {
                 Ok(()) => Ok(VerdictApplied::Ran),
                 Err(err) if is_missing_lean_error(&err) => {
-                    println!(
-                        "cargo:warning=RustyBends: {} passed --check-only; skipping optional --verdict (Lean kernel unavailable). Set BEND_VERDICT=require to enforce.",
+                    let msg = format!(
+                        "RustyBends: {} passed --check-only; skipping optional --verdict (Lean kernel unavailable). Set BEND_VERDICT=require to enforce.",
                         file.display()
+                    );
+                    println!("cargo:warning={msg}");
+                    diagnostics::warn(
+                        Diagnostic::warning(diagnostics::W_VERDICT_SKIPPED, &msg).with_file(file),
                     );
                     Ok(VerdictApplied::Skipped)
                 }
                 Err(err) => Err(err),
             }
+        }
+    }
+}
+
+/// Warning printed when `--verdict` is skipped because no Lean runtime was found.
+fn verdict_skipped_no_lean_message(file: &Path) -> String {
+    format!(
+        "RustyBends: {} passed --check-only; skipping optional --verdict Lean cross-check (install Lean/elan or set BEND_VERDICT=require in CI).",
+        file.display()
+    )
+}
+
+/// Whether `file` needs `--verdict`: it is `LAWS.bend`, declares a `law`, or proves
+/// an equality lemma.
+fn file_has_laws(file: &Path, text: &str) -> bool {
+    let is_laws_file = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("LAWS.bend"))
+        .unwrap_or(false);
+    is_laws_file || !lock::extract_laws_from_source(text).is_empty() || has_equality_lemma(text)
+}
+
+/// Structured parts of a failed `bend` run on `file`: the file, and the law or def
+/// Bend names in its `Location:` line.
+fn note_checker_error(file: &Path, text: &str, err: &str) {
+    let Some(code) = diagnostics::code_of(err) else {
+        return;
+    };
+    let mut detail = Diagnostic::detail(code).with_file(file);
+    if let Some(failed) = law_test::extract_failed_def_name(err) {
+        detail = if lock::extract_laws_from_source(text)
+            .iter()
+            .any(|l| l.name == failed)
+        {
+            detail.with_law(&failed)
+        } else {
+            detail.with_function(&failed)
+        };
+    }
+    diagnostics::note_error(detail);
+}
+
+/// One `E_LAW_FALSE` detail per counterexample, in the order
+/// [`law_test::format_counterexample_diagnosis`] prints them.
+fn note_counterexamples(outcomes: &[law_test::LawEvalOutcome]) {
+    for outcome in outcomes {
+        if let law_test::LawEvalOutcome::Counterexample(ce) = outcome {
+            diagnostics::note_error(
+                Diagnostic::detail("E_LAW_FALSE")
+                    .with_law(&ce.law_name)
+                    .with_counterexample(diagnostics::CounterexampleInfo {
+                        binds: ce.bindings.clone(),
+                        lhs: ce.lhs_val.clone(),
+                        rhs: ce.rhs_val.clone(),
+                        lhs_expr: ce.lhs_display.clone(),
+                        rhs_expr: ce.rhs_display.clone(),
+                    }),
+            );
         }
     }
 }
@@ -1205,6 +1336,11 @@ pub fn check_import_paths(file: &Path, text: &str, verified_dir: &Path) -> Resul
             continue;
         }
         let fail = |why: &str| {
+            diagnostics::note_error(
+                Diagnostic::detail("E_IMPORT_OUTSIDE_VERIFIED")
+                    .with_file(file)
+                    .with_line(idx + 1),
+            );
             Err(format!(
                 "[E_IMPORT_OUTSIDE_VERIFIED] {}:{}: 'import {target}' {why}.\nHint: copy the file into '{}' and import it by a path inside that directory.",
                 file.display(),
@@ -1266,6 +1402,7 @@ fn record_top_level_names(
     }
     for (name, kind) in own {
         if let Some((other_kind, other_file)) = seen.get(&name) {
+            diagnostics::note_error(Diagnostic::detail("E_NAME_COLLISION").with_file(file));
             return Err(format!(
                 "[E_NAME_COLLISION] '{name}' is declared in both {} ({other_kind}) and {} ({kind}).\nHint: RustyBends emits all of verified/ into one Rust module; rename one of them.",
                 other_file.display(),
@@ -1357,7 +1494,210 @@ mod tests {
             list_coverage: false,
             crate_root: Some(root.to_path_buf()),
             no_cache: false,
+            diagnostics: DiagnosticsMode::Off,
         }
+    }
+
+    const FALSE_LAW_SRC: &str = r#"import Base
+
+def double(+n: Nat) -> Nat:
+  Nat.add(n, 1n)
+
+# promise: doubling a number adds it to itself
+law double_is_sum:
+  for +n: Nat
+  {double(n) == Nat.add(n, n) : Nat}
+
+def double_is_sum(n):
+  {==}
+"#;
+
+    const FALSE_LAW_BEND_ERR: &str = "[E_BEND_CHECK_FAILED] 'bend verified/core.bend --check-only' failed:\n\u{2717} double_is_sum\nLocation: double_is_sum\n\"mismatch\"\tC:\\x\n";
+
+    fn read_diagnostics(cfg: &Config) -> Vec<diagnostics::json_test::Json> {
+        let text = fs::read_to_string(cfg.out_dir.join(diagnostics::DIAGNOSTICS_FILE))
+            .expect("diagnostics file written");
+        text.lines()
+            .map(|line| {
+                diagnostics::json_test::parse(line)
+                    .unwrap_or_else(|e| panic!("invalid JSON line ({e}): {line}"))
+            })
+            .collect()
+    }
+
+    fn field<'a>(record: &'a diagnostics::json_test::Json, key: &str) -> Option<&'a str> {
+        record.get(key).and_then(|v| v.str())
+    }
+
+    #[test]
+    fn diagnostics_json_reports_false_law_with_counterexample() {
+        use diagnostics::json_test::Json;
+        let root = temp_workspace("diag_false_law");
+        fs::write(root.join("verified/core.bend"), FALSE_LAW_SRC).unwrap();
+        let mut cfg = make_cfg(&root);
+        cfg.diagnostics = DiagnosticsMode::Json;
+
+        let err = run_with_checker(&cfg, |_, _| Err(FALSE_LAW_BEND_ERR.to_string()))
+            .expect_err("false law must fail");
+        assert!(
+            err.starts_with("[E_LAW_FALSE] law double_is_sum is FALSE"),
+            "{err}"
+        );
+
+        let records = read_diagnostics(&cfg);
+        assert_eq!(records.len(), 2, "{records:?}");
+        let law_false = &records[0];
+        assert_eq!(law_false.get("version"), Some(&Json::Num(1.0)));
+        assert_eq!(field(law_false, "severity"), Some("error"));
+        assert_eq!(field(law_false, "code"), Some("E_LAW_FALSE"));
+        assert_eq!(field(law_false, "law"), Some("double_is_sum"));
+        assert_eq!(field(law_false, "file"), Some("verified/core.bend"));
+        assert_eq!(law_false.get("line"), Some(&Json::Num(7.0)));
+        let message = field(law_false, "message").unwrap();
+        assert!(err.starts_with(message), "message must be the printed text");
+        assert!(message.contains("\n  lhs double("), "{message}");
+
+        let ce = law_false.get("counterexample").expect("counterexample");
+        let Some(Json::Arr(binds)) = ce.get("binds") else {
+            panic!("binds: {ce:?}");
+        };
+        assert_eq!(binds.len(), 1, "{binds:?}");
+        assert_eq!(field(&binds[0], "name"), Some("n"));
+        let n: u64 = field(&binds[0], "value").unwrap().parse().unwrap();
+        let (lhs, rhs) = (field(ce, "lhs").unwrap(), field(ce, "rhs").unwrap());
+        assert_eq!(lhs, (n + 1).to_string());
+        assert_eq!(rhs, (n + n).to_string());
+        assert!(field(ce, "lhs_expr").unwrap().starts_with("double("));
+        assert!(field(ce, "rhs_expr").unwrap().starts_with("Nat.add("));
+
+        // The Bend error itself, with its quote, tab, backslash and non-ASCII intact.
+        let bend = &records[1];
+        assert_eq!(field(bend, "code"), Some("E_BEND_CHECK_FAILED"));
+        assert_eq!(field(bend, "law"), Some("double_is_sum"));
+        assert_eq!(field(bend, "file"), Some("verified/core.bend"));
+        assert_eq!(field(bend, "message"), Some(FALSE_LAW_BEND_ERR.trim_end()));
+        assert!(err.ends_with(FALSE_LAW_BEND_ERR), "{err}");
+
+        // With diagnostics off the error text is identical and no file is written.
+        let off_root = temp_workspace("diag_false_law_off");
+        fs::write(off_root.join("verified/core.bend"), FALSE_LAW_SRC).unwrap();
+        let off_cfg = make_cfg(&off_root);
+        let off_err = run_with_checker(&off_cfg, |_, _| Err(FALSE_LAW_BEND_ERR.to_string()))
+            .expect_err("false law must fail");
+        assert_eq!(
+            off_err,
+            err.replace(&*root.to_string_lossy(), &off_root.to_string_lossy())
+        );
+        assert!(!off_cfg.out_dir.join(diagnostics::DIAGNOSTICS_FILE).exists());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&off_root);
+    }
+
+    #[test]
+    fn diagnostics_json_is_empty_on_clean_build_and_never_stale() {
+        let root = temp_workspace("diag_clean");
+        let core = root.join("verified/core.bend");
+        let good = "def inc(+n: Nat) -> Nat:\n  n + 1n\n\n# promise: inc(2n) returns 3n\nlaw inc_two:\n  inc(2n) == 3n\n\nproof inc_two:\n  refl\n";
+        fs::write(&core, good).unwrap();
+        let mut cfg = make_cfg(&root);
+        cfg.diagnostics = DiagnosticsMode::Json;
+        let diag_file = cfg.out_dir.join(diagnostics::DIAGNOSTICS_FILE);
+
+        run_with_checker(&cfg, |_, _| Ok(())).expect("clean build");
+        assert_eq!(fs::read_to_string(&diag_file).unwrap(), "");
+
+        // A failure fills the file; the next clean (cached-hash) build empties it again.
+        fs::write(
+            &core,
+            good.replace("refl\n", "refl\n\ndef bad?(n: Nat) -> Nat:\n  n\n"),
+        )
+        .unwrap();
+        run_with_checker(&cfg, |_, _| Ok(())).expect_err("unchecked def fails");
+        let records = read_diagnostics(&cfg);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(field(&records[0], "code"), Some("E_UNCHECKED_DEF"));
+        assert_eq!(field(&records[0], "function"), Some("bad"));
+        assert_eq!(field(&records[0], "file"), Some("verified/core.bend"));
+        assert_eq!(
+            records[0].get("line"),
+            Some(&diagnostics::json_test::Json::Num(11.0))
+        );
+
+        fs::write(&core, good).unwrap();
+        run_with_checker(&cfg, |_, _| Ok(())).expect("clean again");
+        assert_eq!(fs::read_to_string(&diag_file).unwrap(), "");
+        let mut calls = 0;
+        run_with_checker(&cfg, |_, _| {
+            calls += 1;
+            Ok(())
+        })
+        .expect("cache hit");
+        assert_eq!(calls, 0, "expected a cache hit");
+        assert_eq!(fs::read_to_string(&diag_file).unwrap(), "");
+
+        // Env unset (mode off): nothing is written, and an old file is left alone.
+        let off_root = temp_workspace("diag_clean_off");
+        fs::write(off_root.join("verified/core.bend"), good).unwrap();
+        let off_cfg = make_cfg(&off_root);
+        run_with_checker(&off_cfg, |_, _| Ok(())).expect("clean build");
+        assert!(!off_cfg.out_dir.join(diagnostics::DIAGNOSTICS_FILE).exists());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&off_root);
+    }
+
+    #[test]
+    fn diagnostics_json_records_warnings_including_on_cache_hits() {
+        let root = temp_workspace("diag_warnings");
+        let core = root.join("verified/core.bend");
+        fs::write(
+            &core,
+            "def inc(+n: Nat) -> Nat:\n  n + 1n\n\n# promise: inc(2n) returns 3n\nlaw inc_two:\n  inc(2n) == 3n\n\nproof inc_two:\n  refl\n",
+        )
+        .unwrap();
+        let mut cfg = make_cfg(&root);
+        run_with_checker(&cfg, |_, _| Ok(())).expect("seal the law");
+        // Drop the promise of the now-locked law: a warning, not an error.
+        fs::write(
+            &core,
+            "def inc(+n: Nat) -> Nat:\n  n + 1n\n\nlaw inc_two:\n  inc(2n) == 3n\n\nproof inc_two:\n  refl\n",
+        )
+        .unwrap();
+        cfg.diagnostics = DiagnosticsMode::Json;
+        cfg.verdict_mode = VerdictMode::Auto;
+        let mut calls = 0;
+        for _ in 0..2 {
+            run_pipeline(&cfg, Some("bend 2.0.40"), false, |_, _| {
+                calls += 1;
+                Ok(VerdictApplied::Skipped)
+            })
+            .expect("warnings do not fail the build");
+        }
+        assert_eq!(calls, 1, "second run must hit the cache");
+        let records = read_diagnostics(&cfg);
+        let codes: Vec<_> = records.iter().map(|r| field(r, "code")).collect();
+        assert_eq!(
+            codes,
+            vec![
+                Some(diagnostics::W_LAW_PROMISE_REMOVED),
+                Some(diagnostics::W_VERDICT_SKIPPED)
+            ],
+            "{records:?}"
+        );
+        assert_eq!(field(&records[0], "severity"), Some("warning"));
+        assert_eq!(field(&records[0], "law"), Some("inc_two"));
+        assert_eq!(field(&records[0], "file"), Some("verified/core.bend"));
+        assert_eq!(
+            records[0].get("line"),
+            Some(&diagnostics::json_test::Json::Num(4.0))
+        );
+        assert!(field(&records[0], "message")
+            .unwrap()
+            .starts_with("RustyBends [law inc_two]: promise removed"));
+        assert_eq!(field(&records[1], "file"), Some("verified/core.bend"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

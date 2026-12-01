@@ -137,6 +137,58 @@ Import it in any file under `verified/` with `import nat_lemmas.bend as L`. Ever
 | `RUSTY_BENDS_LIST_PANICS` | `1`: prints every checked-growth `Nat` panic site in the emitted Rust as `RustyBends panic [function]: op at file:line`, plus a total. Non-total functions that reach a panicking function through calls are listed as `call <callee>`. |
 | `RUSTY_BENDS_LIST_COVERAGE` | `1`: prints each emitted function's direct and transitive law coverage, functions reached by no law, and laws naming only functions that production code never calls (also via `rusty-bends-laws --coverage [dir]`). Only calls, `path::name` references, and `use` imports count; same-named fields, locals, and methods do not. Calls from `tests/`, `benches/`, `#[cfg(test)]`, or `#[test]` code are reported as `rust=tests-only`. |
 | `RUSTY_BENDS_NO_CACHE` | `1`: bypasses the incremental `OUT_DIR/rusty-bends.cache` check and the `OUT_DIR/rusty-bends-mutate.cache` mutation results for that build (the cache is also keyed by the `rusty-bends-build` source hash, verdict status, CLI flags, and Bend binary/version). |
+| `RUSTY_BENDS_DIAGNOSTICS` | `json`: also writes every error and warning of the build to `OUT_DIR/rusty-bends-diagnostics.jsonl`, one JSON object per line, and prints its path as `cargo:warning=RustyBends diagnostics: <absolute path>`. See [Machine-readable diagnostics](#machine-readable-diagnostics). |
+
+## Machine-readable diagnostics
+
+For CI scripts and coding agents, `RUSTY_BENDS_DIAGNOSTICS=json` adds a structured copy of
+the build's diagnostics. The human-readable output does not change; with the variable unset
+nothing is written.
+
+The build script rewrites `$OUT_DIR/rusty-bends-diagnostics.jsonl` on every run (a clean build
+leaves it empty, so an old failure never lingers, cache hits included) and prints its location:
+
+```text
+warning: example-app@0.1.0: RustyBends diagnostics: /path/to/target/debug/build/example-app-…/out/rusty-bends-diagnostics.jsonl
+```
+
+Each line is one JSON object:
+
+```json
+{"version":1,"severity":"error","code":"E_LAW_FALSE","message":"[E_LAW_FALSE] law double_is_sum is FALSE for this code (evaluated with emitted Rust):\n  n = 0\n  ...","file":"verified/core.bend","line":7,"law":"double_is_sum","counterexample":{"binds":[{"name":"n","value":"0"}],"lhs":"1","rhs":"0","lhs_expr":"double(0)","rhs_expr":"Nat.add(0, 0)"}}
+```
+
+| Field | Presence | Meaning |
+|---|---|---|
+| `version` | always | Schema version, currently `1`. |
+| `severity` | always | `"error"` (the build failed) or `"warning"`. |
+| `code` | always | `E_...` code as shown in brackets in the text, or a `W_...` code (below). An error with no code of its own (an I/O error, say) is `E_UNCLASSIFIED`. |
+| `message` | always | The full human-readable text, exactly as printed. |
+| `file` | when known | The `.bend` file, relative to the crate root when it is under it. |
+| `line` | when known | 1-based line in `file` (the `law` / `def` declaration, or the offending line). |
+| `law` | when known | Name of the law concerned. |
+| `function` | when known | Name of the `def` concerned. |
+| `counterexample` | `E_LAW_FALSE` | `binds` (`[{"name","value"}]` in `for` order), `lhs` / `rhs` (the values of each side) and `lhs_expr` / `rhs_expr` (each side with the values substituted). |
+
+**Stability:** the schema is append-only. Later versions may add fields or codes, but never
+rename or remove a field or change its meaning; parsers should ignore fields they do not know.
+Fields that are unknown for a diagnostic are left out rather than written as `null`.
+
+Warning codes:
+
+| Code | Warning |
+|---|---|
+| `W_VERDICT_SKIPPED` | `--verdict` was skipped because Lean is not available (`BEND_VERDICT=auto`). |
+| `W_LAW_PROMISE_MISSING` | A locked law has no `# promise:` comment. |
+| `W_LAW_PROMISE_REMOVED` | A locked law's `# promise:` comment was removed. |
+| `W_LAW_PROMISE_CHANGED` | A locked law's promise wording changed (its lock hash did not). |
+| `W_LAW_PROMISE_ADDED` | A locked law gained a `# promise:` comment. |
+| `W_LAW_UNCHECKED_ACCEPTED` | A law that cannot be mutation-checked was accepted by its `# unchecked:` marker. |
+| `W_UNCHECKED_MARKER_UNNEEDED` | A law carries an `# unchecked:` marker although it can be mutation-checked. |
+
+A warning that carries an `E_` code in its text keeps it (`E_MUTANT_BUILD` for a locked law's
+mutants that do not compile). Listings requested with `RUSTY_BENDS_LIST_*` or
+`RUSTY_BENDS_MUTATE` are reports, not diagnostics, and do not appear in the file.
 
 ## Repository layout
 
