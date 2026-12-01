@@ -12,6 +12,7 @@
 //! - Deleting a locked law trips E_LAW_LOCK_TAMPERED.
 //! - Adding a brand-new law is allowed without unlocking.
 
+use crate::diagnostics::{self, Diagnostic};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -48,6 +49,11 @@ pub fn extract_canonical_laws(files: &[PathBuf]) -> Result<BTreeMap<String, Cano
         let content = fs::read_to_string(file).map_err(|e| e.to_string())?;
         for law in extract_laws_from_source(&content) {
             if let Some(first) = origin.get(&law.name) {
+                diagnostics::note_error(
+                    Diagnostic::detail("E_LAW_DUPLICATE")
+                        .with_file(file)
+                        .with_law(&law.name),
+                );
                 return Err(format!(
                     "[E_LAW_DUPLICATE] Law '{}' is declared more than once ({} and {}).\nHint: give each law a unique name; rusty-bends.lock keys laws by name.",
                     law.name,
@@ -555,6 +561,7 @@ pub fn check_law_lock_with_mode(
         if let LockUpdateMode::Named(targets) = mode {
             for target in targets {
                 if !current.contains_key(target) && !existing.contains_key(target) {
+                    diagnostics::note_error(Diagnostic::detail("E_LAW_NOT_FOUND").with_law(target));
                     return Err(format!(
                         "[E_LAW_NOT_FOUND] RUSTY_BENDS_UPDATE_LAWS named unknown law '{target}', which is not in verified/ or {}.",
                         lock_file.display()
@@ -575,11 +582,17 @@ pub fn check_law_lock_with_mode(
             if !allowed_to_change {
                 match current.get(law_name) {
                     None => {
+                        diagnostics::note_error(
+                            Diagnostic::detail("E_LAW_LOCK_TAMPERED").with_law(law_name),
+                        );
                         return Err(format!(
                             "[E_LAW_LOCK_TAMPERED] Locked law '{law_name}' was deleted.\nHint: Restore 'law {law_name}' in verified/, or approve intentionally with RUSTY_BENDS_UPDATE_LAWS={law_name} cargo check (or RUSTY_BENDS_UPDATE_LAWS=1)."
                         ));
                     }
                     Some(actual) if !lock_entry_matches(old_entry, actual) => {
+                        diagnostics::note_error(
+                            Diagnostic::detail("E_LAW_LOCK_TAMPERED").with_law(law_name),
+                        );
                         return Err(format!(
                             "[E_LAW_LOCK_TAMPERED] Locked law '{law_name}' was modified (expected {}, got {}).\nHint: Restore the original law statement, or approve intentionally with RUSTY_BENDS_UPDATE_LAWS={law_name} cargo check (or RUSTY_BENDS_UPDATE_LAWS=1).",
                             old_entry.hash, actual.hash
@@ -703,6 +716,9 @@ pub fn check_law_lock_with_mode(
                 let mut next_lock = BTreeMap::new();
                 for target in targets {
                     let Some(cur) = current.get(target) else {
+                        diagnostics::note_error(
+                            Diagnostic::detail("E_LAW_NOT_FOUND").with_law(target),
+                        );
                         return Err(format!(
                             "[E_LAW_NOT_FOUND] RUSTY_BENDS_UPDATE_LAWS named unknown law '{target}', which is not in verified/ or {}.",
                             lock_file.display()
@@ -720,6 +736,7 @@ pub fn check_law_lock_with_mode(
     for name in &new_names {
         if let Some(law) = current.get(name) {
             if law.promise.is_none() {
+                diagnostics::note_error(Diagnostic::detail("E_LAW_NO_PROMISE").with_law(name));
                 return Err(format!(
                     "[E_LAW_NO_PROMISE] New law '{name}' is missing a plain-English '# promise:' comment.\nHint: Add '# promise: <one-sentence statement of what this law guarantees>' (and optionally '# harm: ...') directly above 'law {name}:'."
                 ));
@@ -730,20 +747,24 @@ pub fn check_law_lock_with_mode(
     let mut warnings = Vec::new();
     for name in &locked_names {
         if let Some(law) = current.get(name) {
-            match (&law.promise, locked_promises.get(name)) {
-                (None, Some(old)) => warnings.push(format!(
+            let warning = match (&law.promise, locked_promises.get(name)) {
+                (None, Some(old)) => Some((diagnostics::W_LAW_PROMISE_REMOVED, format!(
                     "RustyBends [law {name}]: promise removed (was: \"{old}\"); add '# promise: ...' directly above 'law {name}:'."
-                )),
-                (None, None) => warnings.push(format!(
+                ))),
+                (None, None) => Some((diagnostics::W_LAW_PROMISE_MISSING, format!(
                     "RustyBends [law {name}]: locked law is missing a '# promise:' comment. Add '# promise: <one-sentence rule>' directly above 'law {name}:'."
-                )),
-                (Some(cur), Some(old)) if cur != old => warnings.push(format!(
+                ))),
+                (Some(cur), Some(old)) if cur != old => Some((diagnostics::W_LAW_PROMISE_CHANGED, format!(
                     "RustyBends [law {name}]: promise wording changed (lock hash unchanged): \"{old}\" -> \"{cur}\""
-                )),
-                (Some(cur), None) => warnings.push(format!(
+                ))),
+                (Some(cur), None) => Some((diagnostics::W_LAW_PROMISE_ADDED, format!(
                     "RustyBends [law {name}]: promise added (lock hash unchanged): \"{cur}\""
-                )),
-                (Some(_), Some(_)) => {}
+                ))),
+                (Some(_), Some(_)) => None,
+            };
+            if let Some((code, msg)) = warning {
+                diagnostics::warn(Diagnostic::warning(code, &msg).with_law(name));
+                warnings.push(msg);
             }
         }
     }

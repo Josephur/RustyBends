@@ -368,6 +368,7 @@ fn main() {
 //! - Deleting a locked law trips E_LAW_LOCK_TAMPERED.
 //! - Adding a brand-new law is allowed without unlocking.
 
+use crate::diagnostics::{self, Diagnostic};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -404,6 +405,11 @@ pub fn extract_canonical_laws(files: &[PathBuf]) -> Result<BTreeMap<String, Cano
         let content = fs::read_to_string(file).map_err(|e| e.to_string())?;
         for law in extract_laws_from_source(&content) {
             if let Some(first) = origin.get(&law.name) {
+                diagnostics::note_error(
+                    Diagnostic::detail("E_LAW_DUPLICATE")
+                        .with_file(file)
+                        .with_law(&law.name),
+                );
                 return Err(format!(
                     "[E_LAW_DUPLICATE] Law '{}' is declared more than once ({} and {}).\\nHint: give each law a unique name; rusty-bends.lock keys laws by name.",
                     law.name,
@@ -911,6 +917,7 @@ pub fn check_law_lock_with_mode(
         if let LockUpdateMode::Named(targets) = mode {
             for target in targets {
                 if !current.contains_key(target) && !existing.contains_key(target) {
+                    diagnostics::note_error(Diagnostic::detail("E_LAW_NOT_FOUND").with_law(target));
                     return Err(format!(
                         "[E_LAW_NOT_FOUND] RUSTY_BENDS_UPDATE_LAWS named unknown law '{target}', which is not in verified/ or {}.",
                         lock_file.display()
@@ -931,11 +938,17 @@ pub fn check_law_lock_with_mode(
             if !allowed_to_change {
                 match current.get(law_name) {
                     None => {
+                        diagnostics::note_error(
+                            Diagnostic::detail("E_LAW_LOCK_TAMPERED").with_law(law_name),
+                        );
                         return Err(format!(
                             "[E_LAW_LOCK_TAMPERED] Locked law '{law_name}' was deleted.\\nHint: Restore 'law {law_name}' in verified/, or approve intentionally with RUSTY_BENDS_UPDATE_LAWS={law_name} cargo check (or RUSTY_BENDS_UPDATE_LAWS=1)."
                         ));
                     }
                     Some(actual) if !lock_entry_matches(old_entry, actual) => {
+                        diagnostics::note_error(
+                            Diagnostic::detail("E_LAW_LOCK_TAMPERED").with_law(law_name),
+                        );
                         return Err(format!(
                             "[E_LAW_LOCK_TAMPERED] Locked law '{law_name}' was modified (expected {}, got {}).\\nHint: Restore the original law statement, or approve intentionally with RUSTY_BENDS_UPDATE_LAWS={law_name} cargo check (or RUSTY_BENDS_UPDATE_LAWS=1).",
                             old_entry.hash, actual.hash
@@ -1059,6 +1072,9 @@ pub fn check_law_lock_with_mode(
                 let mut next_lock = BTreeMap::new();
                 for target in targets {
                     let Some(cur) = current.get(target) else {
+                        diagnostics::note_error(
+                            Diagnostic::detail("E_LAW_NOT_FOUND").with_law(target),
+                        );
                         return Err(format!(
                             "[E_LAW_NOT_FOUND] RUSTY_BENDS_UPDATE_LAWS named unknown law '{target}', which is not in verified/ or {}.",
                             lock_file.display()
@@ -1076,6 +1092,7 @@ pub fn check_law_lock_with_mode(
     for name in &new_names {
         if let Some(law) = current.get(name) {
             if law.promise.is_none() {
+                diagnostics::note_error(Diagnostic::detail("E_LAW_NO_PROMISE").with_law(name));
                 return Err(format!(
                     "[E_LAW_NO_PROMISE] New law '{name}' is missing a plain-English '# promise:' comment.\\nHint: Add '# promise: <one-sentence statement of what this law guarantees>' (and optionally '# harm: ...') directly above 'law {name}:'."
                 ));
@@ -1086,20 +1103,24 @@ pub fn check_law_lock_with_mode(
     let mut warnings = Vec::new();
     for name in &locked_names {
         if let Some(law) = current.get(name) {
-            match (&law.promise, locked_promises.get(name)) {
-                (None, Some(old)) => warnings.push(format!(
+            let warning = match (&law.promise, locked_promises.get(name)) {
+                (None, Some(old)) => Some((diagnostics::W_LAW_PROMISE_REMOVED, format!(
                     "RustyBends [law {name}]: promise removed (was: \\"{old}\\"); add '# promise: ...' directly above 'law {name}:'."
-                )),
-                (None, None) => warnings.push(format!(
+                ))),
+                (None, None) => Some((diagnostics::W_LAW_PROMISE_MISSING, format!(
                     "RustyBends [law {name}]: locked law is missing a '# promise:' comment. Add '# promise: <one-sentence rule>' directly above 'law {name}:'."
-                )),
-                (Some(cur), Some(old)) if cur != old => warnings.push(format!(
+                ))),
+                (Some(cur), Some(old)) if cur != old => Some((diagnostics::W_LAW_PROMISE_CHANGED, format!(
                     "RustyBends [law {name}]: promise wording changed (lock hash unchanged): \\"{old}\\" -> \\"{cur}\\""
-                )),
-                (Some(cur), None) => warnings.push(format!(
+                ))),
+                (Some(cur), None) => Some((diagnostics::W_LAW_PROMISE_ADDED, format!(
                     "RustyBends [law {name}]: promise added (lock hash unchanged): \\"{cur}\\""
-                )),
-                (Some(_), Some(_)) => {}
+                ))),
+                (Some(_), Some(_)) => None,
+            };
+            if let Some((code, msg)) = warning {
+                diagnostics::warn(Diagnostic::warning(code, &msg).with_law(name));
+                warnings.push(msg);
             }
         }
     }
@@ -6434,11 +6455,14 @@ def dup_end():
 //! }
 
 pub mod coverage;
+pub mod diagnostics;
 pub mod emit;
+pub mod explain;
 pub mod law_test;
 pub mod lock;
 pub mod mutate;
 
+pub use diagnostics::DiagnosticsMode;
 pub use lock::LockUpdateMode;
 pub use mutate::MutateMode;
 
@@ -6446,6 +6470,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use diagnostics::Diagnostic;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerdictMode {
@@ -6526,6 +6552,9 @@ pub struct Config {
     pub forbid_update: bool,
     /// \`RUSTY_BENDS_MAX_UNCHECKED=N\`: cap on \`# unchecked:\` markers not yet in the lock.
     pub max_unchecked: UncheckedLimit,
+    /// \`RUSTY_BENDS_DIAGNOSTICS=json\`: also write every error and warning to
+    /// \`OUT_DIR/rusty-bends-diagnostics.jsonl\` (see [\`diagnostics\`]).
+    pub diagnostics: DiagnosticsMode,
 }
 
 impl Default for Config {
@@ -6563,6 +6592,9 @@ impl Default for Config {
         let max_unchecked =
             UncheckedLimit::parse(env::var("RUSTY_BENDS_MAX_UNCHECKED").ok().as_deref());
         let allow_lock_update = lock_update == LockUpdateMode::All;
+        let diagnostics = env::var("RUSTY_BENDS_DIAGNOSTICS")
+            .map(|v| DiagnosticsMode::parse(&v))
+            .unwrap_or_default();
         Self {
             verified_dir: PathBuf::from("verified"),
             bend_bin: resolve_bend_bin(
@@ -6591,6 +6623,7 @@ impl Default for Config {
             update_requested,
             forbid_update,
             max_unchecked,
+            diagnostics,
         }
     }
 }
@@ -6618,7 +6651,10 @@ pub const BUILDER_HASH: &str = env!("RUSTY_BENDS_BUILD_HASH");
 /// the directory if needed. Only writes when the file is missing or differs, keeping
 /// mtime stable for Cargo incremental rebuilds.
 pub fn write_nat_lemmas(dir: impl AsRef<Path>) -> Result<PathBuf, String> {
-    let dir = dir.as_ref();
+    write_nat_lemmas_unexplained(dir.as_ref()).map_err(|e| explain::with_explain(&e))
+}
+
+fn write_nat_lemmas_unexplained(dir: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| {
         format!(
             "[E_NAT_LEMMAS_WRITE] Failed to create '{}': {e}",
@@ -6699,6 +6735,7 @@ const RERUN_ENV_VARS: &[&str] = &[
     "RUSTY_BENDS_NO_CACHE",
     "RUSTY_BENDS_FORBID_UPDATE",
     "RUSTY_BENDS_MAX_UNCHECKED",
+    "RUSTY_BENDS_DIAGNOSTICS",
     "BEND_BIN",
     "BEND_PIN_VERSION",
     "BEND_CHECK_FLAG",
@@ -6707,7 +6744,30 @@ const RERUN_ENV_VARS: &[&str] = &[
     "BENDTT",
 ];
 
+/// Runs the whole build check for \`cfg\`. Every error ends with an
+/// \`explain: rusty-bends-laws --explain E_X\` line for each error code it reports.
 pub fn run(cfg: &Config) -> Result<Option<PathBuf>, String> {
+    run_unexplained(cfg).map_err(|e| explain::with_explain(&e))
+}
+
+fn run_unexplained(cfg: &Config) -> Result<Option<PathBuf>, String> {
+    collect_diagnostics(cfg, || run_with_bend_cli(cfg))
+}
+
+/// Runs \`body\` under the \`RUSTY_BENDS_DIAGNOSTICS\` collector of \`cfg\`.
+fn collect_diagnostics<T>(
+    cfg: &Config,
+    body: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    diagnostics::collect(
+        cfg.diagnostics,
+        &cfg.out_dir,
+        cfg.crate_root.as_deref(),
+        body,
+    )
+}
+
+fn run_with_bend_cli(cfg: &Config) -> Result<Option<PathBuf>, String> {
     println!("cargo:rerun-if-changed={}", cfg.verified_dir.display());
     println!("cargo:rerun-if-changed={}", cfg.lock_file.display());
     println!("cargo:rerun-if-changed={}", cfg.pin_file.display());
@@ -6971,6 +7031,7 @@ where
         checker(file, has_laws)?;
         Ok(expected)
     })
+    .map_err(|e| explain::with_explain(&e))
 }
 
 fn run_pipeline<F>(
@@ -6992,6 +7053,27 @@ where
 }
 
 fn run_pipeline_with_builder<F>(
+    cfg: &Config,
+    bend_version: Option<&str>,
+    builder_hash: &str,
+    verdict_runtime_available: bool,
+    checker: F,
+) -> Result<Option<PathBuf>, String>
+where
+    F: FnMut(&Path, bool) -> Result<VerdictApplied, String>,
+{
+    collect_diagnostics(cfg, || {
+        pipeline_steps(
+            cfg,
+            bend_version,
+            builder_hash,
+            verdict_runtime_available,
+            checker,
+        )
+    })
+}
+
+fn pipeline_steps<F>(
     cfg: &Config,
     bend_version: Option<&str>,
     builder_hash: &str,
@@ -7018,6 +7100,7 @@ where
     let mut bend_files = Vec::new();
     collect_bend_files(&cfg.verified_dir, &mut bend_files)?;
     bend_files.sort();
+    diagnostics::set_sources(&bend_files);
 
     if bend_files.is_empty() {
         return Err(format!(
@@ -7084,6 +7167,21 @@ where
         && !cfg.list_panics
         && !cfg.list_coverage
     {
+        if expected_verdict == VerdictApplied::Skipped && diagnostics::is_active() {
+            // The cached build skipped --verdict; its warnings belong in this run's file too.
+            for file in &bend_files {
+                let text = fs::read_to_string(file).map_err(|e| e.to_string())?;
+                if file_has_laws(file, &text) {
+                    diagnostics::warn(
+                        Diagnostic::warning(
+                            diagnostics::W_VERDICT_SKIPPED,
+                            &verdict_skipped_no_lean_message(file),
+                        )
+                        .with_file(file),
+                    );
+                }
+            }
+        }
         return Ok(if cfg.emit_rust {
             Some(verified_rs)
         } else {
@@ -7099,6 +7197,12 @@ where
     for file in &bend_files {
         let text = fs::read_to_string(file).map_err(|e| e.to_string())?;
         if let Some(bad) = find_unchecked_defs(&text).first() {
+            diagnostics::note_error(
+                Diagnostic::detail("E_UNCHECKED_DEF")
+                    .with_file(file)
+                    .with_line(bad.line)
+                    .with_function(&bad.name),
+            );
             return Err(format!(
                 "[E_UNCHECKED_DEF] {}:{}: def '{}' is {} — Bend trusts its type without checking its code, so it cannot be part of a verified build.\\nHint: move it out of '{}' or give it a checked body.",
                 file.display(),
@@ -7116,14 +7220,7 @@ where
 
     let mut saw_verdict_skipped = false;
     for (file, text) in &file_sources {
-        let is_laws_file = file
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.eq_ignore_ascii_case("LAWS.bend"))
-            .unwrap_or(false);
-        let has_laws = is_laws_file
-            || !lock::extract_laws_from_source(text).is_empty()
-            || has_equality_lemma(text);
+        let has_laws = file_has_laws(file, text);
 
         match checker(file, has_laws) {
             Ok(VerdictApplied::Skipped) => {
@@ -7131,6 +7228,7 @@ where
             }
             Ok(VerdictApplied::Ran | VerdictApplied::Off) => {}
             Err(err) => {
+                note_checker_error(file, text, &err);
                 if !is_bend_cli_invocation_error(&err) {
                     let file_laws = law_test::parse_laws(text);
                     if !file_laws.is_empty() {
@@ -7145,6 +7243,7 @@ where
                             &target_names,
                             &cfg.out_dir,
                         ) {
+                            note_counterexamples(&outcomes);
                             let diagnosis = law_test::format_counterexample_diagnosis(
                                 &outcomes,
                                 &pre_locked_laws,
@@ -7246,23 +7345,87 @@ fn verify_with_bend_cli(
         }
         VerdictMode::Auto => {
             if !has_verdict_runtime() {
-                println!(
-                    "cargo:warning=RustyBends: {} passed --check-only; skipping optional --verdict Lean cross-check (install Lean/elan or set BEND_VERDICT=require in CI).",
-                    file.display()
+                let msg = verdict_skipped_no_lean_message(file);
+                println!("cargo:warning={msg}");
+                diagnostics::warn(
+                    Diagnostic::warning(diagnostics::W_VERDICT_SKIPPED, &msg).with_file(file),
                 );
                 return Ok(VerdictApplied::Skipped);
             }
             match run_bend_step(&cfg.bend_bin, &cfg.verdict_flag, file) {
                 Ok(()) => Ok(VerdictApplied::Ran),
                 Err(err) if is_missing_lean_error(&err) => {
-                    println!(
-                        "cargo:warning=RustyBends: {} passed --check-only; skipping optional --verdict (Lean kernel unavailable). Set BEND_VERDICT=require to enforce.",
+                    let msg = format!(
+                        "RustyBends: {} passed --check-only; skipping optional --verdict (Lean kernel unavailable). Set BEND_VERDICT=require to enforce.",
                         file.display()
+                    );
+                    println!("cargo:warning={msg}");
+                    diagnostics::warn(
+                        Diagnostic::warning(diagnostics::W_VERDICT_SKIPPED, &msg).with_file(file),
                     );
                     Ok(VerdictApplied::Skipped)
                 }
                 Err(err) => Err(err),
             }
+        }
+    }
+}
+
+/// Warning printed when \`--verdict\` is skipped because no Lean runtime was found.
+fn verdict_skipped_no_lean_message(file: &Path) -> String {
+    format!(
+        "RustyBends: {} passed --check-only; skipping optional --verdict Lean cross-check (install Lean/elan or set BEND_VERDICT=require in CI).",
+        file.display()
+    )
+}
+
+/// Whether \`file\` needs \`--verdict\`: it is \`LAWS.bend\`, declares a \`law\`, or proves
+/// an equality lemma.
+fn file_has_laws(file: &Path, text: &str) -> bool {
+    let is_laws_file = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("LAWS.bend"))
+        .unwrap_or(false);
+    is_laws_file || !lock::extract_laws_from_source(text).is_empty() || has_equality_lemma(text)
+}
+
+/// Structured parts of a failed \`bend\` run on \`file\`: the file, and the law or def
+/// Bend names in its \`Location:\` line.
+fn note_checker_error(file: &Path, text: &str, err: &str) {
+    let Some(code) = diagnostics::code_of(err) else {
+        return;
+    };
+    let mut detail = Diagnostic::detail(code).with_file(file);
+    if let Some(failed) = law_test::extract_failed_def_name(err) {
+        detail = if lock::extract_laws_from_source(text)
+            .iter()
+            .any(|l| l.name == failed)
+        {
+            detail.with_law(&failed)
+        } else {
+            detail.with_function(&failed)
+        };
+    }
+    diagnostics::note_error(detail);
+}
+
+/// One \`E_LAW_FALSE\` detail per counterexample, in the order
+/// [\`law_test::format_counterexample_diagnosis\`] prints them.
+fn note_counterexamples(outcomes: &[law_test::LawEvalOutcome]) {
+    for outcome in outcomes {
+        if let law_test::LawEvalOutcome::Counterexample(ce) = outcome {
+            diagnostics::note_error(
+                Diagnostic::detail("E_LAW_FALSE")
+                    .with_law(&ce.law_name)
+                    .with_counterexample(diagnostics::CounterexampleInfo {
+                        binds: ce.bindings.clone(),
+                        lhs: ce.lhs_val.clone(),
+                        rhs: ce.rhs_val.clone(),
+                        lhs_expr: ce.lhs_display.clone(),
+                        rhs_expr: ce.rhs_display.clone(),
+                    }),
+            );
         }
     }
 }
@@ -7745,6 +7908,11 @@ pub fn check_import_paths(file: &Path, text: &str, verified_dir: &Path) -> Resul
             continue;
         }
         let fail = |why: &str| {
+            diagnostics::note_error(
+                Diagnostic::detail("E_IMPORT_OUTSIDE_VERIFIED")
+                    .with_file(file)
+                    .with_line(idx + 1),
+            );
             Err(format!(
                 "[E_IMPORT_OUTSIDE_VERIFIED] {}:{}: 'import {target}' {why}.\\nHint: copy the file into '{}' and import it by a path inside that directory.",
                 file.display(),
@@ -7806,6 +7974,7 @@ fn record_top_level_names(
     }
     for (name, kind) in own {
         if let Some((other_kind, other_file)) = seen.get(&name) {
+            diagnostics::note_error(Diagnostic::detail("E_NAME_COLLISION").with_file(file));
             return Err(format!(
                 "[E_NAME_COLLISION] '{name}' is declared in both {} ({other_kind}) and {} ({kind}).\\nHint: RustyBends emits all of verified/ into one Rust module; rename one of them.",
                 other_file.display(),
@@ -7900,6 +8069,7 @@ mod tests {
             update_requested: false,
             forbid_update: false,
             max_unchecked: UncheckedLimit::Unlimited,
+            diagnostics: DiagnosticsMode::Off,
         }
     }
 
@@ -8141,6 +8311,210 @@ law area_reaches_eight:
         let _ = fs::remove_dir_all(&root);
     }
 
+    const FALSE_LAW_SRC: &str = r#"import Base
+
+def double(+n: Nat) -> Nat:
+  Nat.add(n, 1n)
+
+# promise: doubling a number adds it to itself
+law double_is_sum:
+  for +n: Nat
+  {double(n) == Nat.add(n, n) : Nat}
+
+def double_is_sum(n):
+  {==}
+"#;
+
+    const FALSE_LAW_BEND_ERR: &str = "[E_BEND_CHECK_FAILED] 'bend verified/core.bend --check-only' failed:\\n\\u{2717} double_is_sum\\nLocation: double_is_sum\\n\\"mismatch\\"\\tC:\\\\x\\n";
+
+    fn read_diagnostics(cfg: &Config) -> Vec<diagnostics::json_test::Json> {
+        let text = fs::read_to_string(cfg.out_dir.join(diagnostics::DIAGNOSTICS_FILE))
+            .expect("diagnostics file written");
+        text.lines()
+            .map(|line| {
+                diagnostics::json_test::parse(line)
+                    .unwrap_or_else(|e| panic!("invalid JSON line ({e}): {line}"))
+            })
+            .collect()
+    }
+
+    fn field<'a>(record: &'a diagnostics::json_test::Json, key: &str) -> Option<&'a str> {
+        record.get(key).and_then(|v| v.str())
+    }
+
+    #[test]
+    fn diagnostics_json_reports_false_law_with_counterexample() {
+        use diagnostics::json_test::Json;
+        let root = temp_workspace("diag_false_law");
+        fs::write(root.join("verified/core.bend"), FALSE_LAW_SRC).unwrap();
+        let mut cfg = make_cfg(&root);
+        cfg.diagnostics = DiagnosticsMode::Json;
+
+        let err = run_with_checker(&cfg, |_, _| Err(FALSE_LAW_BEND_ERR.to_string()))
+            .expect_err("false law must fail");
+        assert!(
+            err.starts_with("[E_LAW_FALSE] law double_is_sum is FALSE"),
+            "{err}"
+        );
+
+        let records = read_diagnostics(&cfg);
+        assert_eq!(records.len(), 2, "{records:?}");
+        let law_false = &records[0];
+        assert_eq!(law_false.get("version"), Some(&Json::Num(1.0)));
+        assert_eq!(field(law_false, "severity"), Some("error"));
+        assert_eq!(field(law_false, "code"), Some("E_LAW_FALSE"));
+        assert_eq!(field(law_false, "law"), Some("double_is_sum"));
+        assert_eq!(field(law_false, "file"), Some("verified/core.bend"));
+        assert_eq!(law_false.get("line"), Some(&Json::Num(7.0)));
+        let message = field(law_false, "message").unwrap();
+        assert!(err.starts_with(message), "message must be the printed text");
+        assert!(message.contains("\\n  lhs double("), "{message}");
+
+        let ce = law_false.get("counterexample").expect("counterexample");
+        let Some(Json::Arr(binds)) = ce.get("binds") else {
+            panic!("binds: {ce:?}");
+        };
+        assert_eq!(binds.len(), 1, "{binds:?}");
+        assert_eq!(field(&binds[0], "name"), Some("n"));
+        let n: u64 = field(&binds[0], "value").unwrap().parse().unwrap();
+        let (lhs, rhs) = (field(ce, "lhs").unwrap(), field(ce, "rhs").unwrap());
+        assert_eq!(lhs, (n + 1).to_string());
+        assert_eq!(rhs, (n + n).to_string());
+        assert!(field(ce, "lhs_expr").unwrap().starts_with("double("));
+        assert!(field(ce, "rhs_expr").unwrap().starts_with("Nat.add("));
+
+        // The Bend error itself, with its quote, tab, backslash and non-ASCII intact.
+        let bend = &records[1];
+        assert_eq!(field(bend, "code"), Some("E_BEND_CHECK_FAILED"));
+        assert_eq!(field(bend, "law"), Some("double_is_sum"));
+        assert_eq!(field(bend, "file"), Some("verified/core.bend"));
+        assert_eq!(field(bend, "message"), Some(FALSE_LAW_BEND_ERR.trim_end()));
+        // The printed text adds \`explain:\` lines after the blocks; JSON messages omit them.
+        assert!(err.contains(FALSE_LAW_BEND_ERR.trim_end()), "{err}");
+        assert!(err.ends_with("--explain E_BEND_CHECK_FAILED"), "{err}");
+
+        // With diagnostics off the error text is identical and no file is written.
+        let off_root = temp_workspace("diag_false_law_off");
+        fs::write(off_root.join("verified/core.bend"), FALSE_LAW_SRC).unwrap();
+        let off_cfg = make_cfg(&off_root);
+        let off_err = run_with_checker(&off_cfg, |_, _| Err(FALSE_LAW_BEND_ERR.to_string()))
+            .expect_err("false law must fail");
+        assert_eq!(
+            off_err,
+            err.replace(&*root.to_string_lossy(), &off_root.to_string_lossy())
+        );
+        assert!(!off_cfg.out_dir.join(diagnostics::DIAGNOSTICS_FILE).exists());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&off_root);
+    }
+
+    #[test]
+    fn diagnostics_json_is_empty_on_clean_build_and_never_stale() {
+        let root = temp_workspace("diag_clean");
+        let core = root.join("verified/core.bend");
+        let good = "def inc(+n: Nat) -> Nat:\\n  n + 1n\\n\\n# promise: inc(2n) returns 3n\\nlaw inc_two:\\n  inc(2n) == 3n\\n\\nproof inc_two:\\n  refl\\n";
+        fs::write(&core, good).unwrap();
+        let mut cfg = make_cfg(&root);
+        cfg.diagnostics = DiagnosticsMode::Json;
+        let diag_file = cfg.out_dir.join(diagnostics::DIAGNOSTICS_FILE);
+
+        run_with_checker(&cfg, |_, _| Ok(())).expect("clean build");
+        assert_eq!(fs::read_to_string(&diag_file).unwrap(), "");
+
+        // A failure fills the file; the next clean (cached-hash) build empties it again.
+        fs::write(
+            &core,
+            good.replace("refl\\n", "refl\\n\\ndef bad?(n: Nat) -> Nat:\\n  n\\n"),
+        )
+        .unwrap();
+        run_with_checker(&cfg, |_, _| Ok(())).expect_err("unchecked def fails");
+        let records = read_diagnostics(&cfg);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(field(&records[0], "code"), Some("E_UNCHECKED_DEF"));
+        assert_eq!(field(&records[0], "function"), Some("bad"));
+        assert_eq!(field(&records[0], "file"), Some("verified/core.bend"));
+        assert_eq!(
+            records[0].get("line"),
+            Some(&diagnostics::json_test::Json::Num(11.0))
+        );
+
+        fs::write(&core, good).unwrap();
+        run_with_checker(&cfg, |_, _| Ok(())).expect("clean again");
+        assert_eq!(fs::read_to_string(&diag_file).unwrap(), "");
+        let mut calls = 0;
+        run_with_checker(&cfg, |_, _| {
+            calls += 1;
+            Ok(())
+        })
+        .expect("cache hit");
+        assert_eq!(calls, 0, "expected a cache hit");
+        assert_eq!(fs::read_to_string(&diag_file).unwrap(), "");
+
+        // Env unset (mode off): nothing is written, and an old file is left alone.
+        let off_root = temp_workspace("diag_clean_off");
+        fs::write(off_root.join("verified/core.bend"), good).unwrap();
+        let off_cfg = make_cfg(&off_root);
+        run_with_checker(&off_cfg, |_, _| Ok(())).expect("clean build");
+        assert!(!off_cfg.out_dir.join(diagnostics::DIAGNOSTICS_FILE).exists());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&off_root);
+    }
+
+    #[test]
+    fn diagnostics_json_records_warnings_including_on_cache_hits() {
+        let root = temp_workspace("diag_warnings");
+        let core = root.join("verified/core.bend");
+        fs::write(
+            &core,
+            "def inc(+n: Nat) -> Nat:\\n  n + 1n\\n\\n# promise: inc(2n) returns 3n\\nlaw inc_two:\\n  inc(2n) == 3n\\n\\nproof inc_two:\\n  refl\\n",
+        )
+        .unwrap();
+        let mut cfg = make_cfg(&root);
+        run_with_checker(&cfg, |_, _| Ok(())).expect("seal the law");
+        // Drop the promise of the now-locked law: a warning, not an error.
+        fs::write(
+            &core,
+            "def inc(+n: Nat) -> Nat:\\n  n + 1n\\n\\nlaw inc_two:\\n  inc(2n) == 3n\\n\\nproof inc_two:\\n  refl\\n",
+        )
+        .unwrap();
+        cfg.diagnostics = DiagnosticsMode::Json;
+        cfg.verdict_mode = VerdictMode::Auto;
+        let mut calls = 0;
+        for _ in 0..2 {
+            run_pipeline(&cfg, Some("bend 2.0.40"), false, |_, _| {
+                calls += 1;
+                Ok(VerdictApplied::Skipped)
+            })
+            .expect("warnings do not fail the build");
+        }
+        assert_eq!(calls, 1, "second run must hit the cache");
+        let records = read_diagnostics(&cfg);
+        let codes: Vec<_> = records.iter().map(|r| field(r, "code")).collect();
+        assert_eq!(
+            codes,
+            vec![
+                Some(diagnostics::W_LAW_PROMISE_REMOVED),
+                Some(diagnostics::W_VERDICT_SKIPPED)
+            ],
+            "{records:?}"
+        );
+        assert_eq!(field(&records[0], "severity"), Some("warning"));
+        assert_eq!(field(&records[0], "law"), Some("inc_two"));
+        assert_eq!(field(&records[0], "file"), Some("verified/core.bend"));
+        assert_eq!(
+            records[0].get("line"),
+            Some(&diagnostics::json_test::Json::Num(4.0))
+        );
+        assert!(field(&records[0], "message")
+            .unwrap()
+            .starts_with("RustyBends [law inc_two]: promise removed"));
+        assert_eq!(field(&records[1], "file"), Some("verified/core.bend"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn verify_and_emit_generates_adt_rust_and_caches() {
         let root = temp_workspace("emit_adt_cache");
@@ -8204,6 +8578,11 @@ law area_reaches_eight:
 
         let err = run_with_checker(&cfg, |_, _| Ok(())).expect_err("must fail on tampered law");
         assert!(err.contains("E_LAW_LOCK_TAMPERED"));
+        assert_eq!(
+            err.lines().last(),
+            Some("  explain: rusty-bends-laws --explain E_LAW_LOCK_TAMPERED"),
+            "{err}"
+        );
 
         // Even with RUSTY_BENDS_UPDATE_LAWS=1, sealing a vacuous law is blocked with E_LAW_VACUOUS
         // and the existing lock file must remain untouched.
@@ -8212,6 +8591,12 @@ law area_reaches_eight:
         let vacuous_err =
             run_with_checker(&approved_cfg, |_, _| Ok(())).expect_err("vacuous update blocked");
         assert!(vacuous_err.contains("E_LAW_VACUOUS"));
+        assert_eq!(
+            vacuous_err.lines().last(),
+            Some("  explain: rusty-bends-laws --explain E_LAW_VACUOUS"),
+            "{vacuous_err}"
+        );
+        assert_eq!(vacuous_err.matches("explain:").count(), 1, "{vacuous_err}");
         assert_eq!(fs::read_to_string(&cfg.lock_file).unwrap(), original_lock);
 
         // Updating to a non-vacuous law with RUSTY_BENDS_UPDATE_LAWS=1 succeeds and updates the lock.
@@ -8709,6 +9094,12 @@ def release_conserves_total(a, f, rel):
         assert!(err_false.contains("lhs ledger_total(ledger_release(Ledger{"));
         assert!(err_false.contains("rhs Nat.add("));
         assert!(err_false.contains("stop: the law is locked"));
+        assert!(
+            err_false
+                .lines()
+                .any(|l| l == "  explain: rusty-bends-laws --explain E_LAW_FALSE"),
+            "{err_false}"
+        );
 
         // 2. True law with an incomplete proof -> no counterexample found, reports proof failure.
         let root2 = temp_workspace("issue7_proof_only");
@@ -12274,6 +12665,7 @@ law keep_same:
 //! without \`==\`) fails with \`[E_LAW_UNCHECKED]\` unless it carries an explicit
 //! \`# unchecked: <reason>\` marker (Issue #14). Locked laws only warn.
 
+use crate::diagnostics::{self, Diagnostic};
 use crate::emit::{
     collect_law_source_slices, emit_items_to_rust, leading_indent, parse_book_items,
     split_case_arm, split_last_additive, split_top_level, split_top_level_once, CtorInfo, Def,
@@ -12439,7 +12831,7 @@ fn format_dropped_suffix(
 }
 
 fn emit_law_build_warnings(law_name: &str, build_err: &str, warnings: &mut Vec<String>) {
-    for line in build_err.lines() {
+    for line in crate::explain::with_explain(build_err).lines() {
         warnings.push(format!("RustyBends mutate [{law_name}]: {line}"));
     }
 }
@@ -12780,10 +13172,17 @@ pub fn run_mutation_checks_with_cache(
     for (idx, report) in reports.iter().enumerate() {
         let is_locked = prepared[idx].is_locked;
         if let Some(ref build_err) = build_errors[idx] {
+            let code = diagnostics::code_of(build_err).unwrap_or(diagnostics::UNCLASSIFIED_CODE);
             if is_locked {
+                let first = warnings.len();
                 emit_law_build_warnings(&report.law_name, build_err, &mut warnings);
+                diagnostics::warn(
+                    Diagnostic::warning(code, &warnings[first..].join("\\n"))
+                        .with_law(&report.law_name),
+                );
                 continue;
             }
+            diagnostics::note_error(Diagnostic::detail(code).with_law(&report.law_name));
             return Err(build_err.clone());
         }
 
@@ -12795,17 +13194,30 @@ pub fn run_mutation_checks_with_cache(
         if !is_locked {
             if let Some(ref reason) = report.skipped_reason {
                 if reason.starts_with(VACUOUS_BASELINE_REASON) && unchecked_marker.is_none() {
+                    diagnostics::note_error(
+                        Diagnostic::detail("E_LAW_VACUOUS").with_law(&report.law_name),
+                    );
                     return Err(format!(
                         "[E_LAW_VACUOUS] Law '{}' is vacuous on the sampled inputs: {reason}, so it never reaches its conclusion and no mutant result means anything.\\nHint: check that the hypotheses of '{}' can hold together (a law that assumes something impossible proves nothing). If they only hold for inputs outside the sampled pool, add '# unchecked: <why>' directly above 'law {}:'.",
                         report.law_name, report.law_name, report.law_name
                     ));
                 }
                 match unchecked_marker {
-                    Some(marker) => warnings.push(format!(
-                        "RustyBends mutate [{}]: UNCHECKED ({reason}); accepted by '# unchecked: {marker}'",
-                        report.law_name
-                    )),
+                    Some(marker) => {
+                        let msg = format!(
+                            "RustyBends mutate [{}]: UNCHECKED ({reason}); accepted by '# unchecked: {marker}'",
+                            report.law_name
+                        );
+                        diagnostics::warn(
+                            Diagnostic::warning(diagnostics::W_LAW_UNCHECKED_ACCEPTED, &msg)
+                                .with_law(&report.law_name),
+                        );
+                        warnings.push(msg);
+                    }
                     None => {
+                        diagnostics::note_error(
+                            Diagnostic::detail("E_LAW_UNCHECKED").with_law(&report.law_name),
+                        );
                         return Err(format!(
                             "[E_LAW_UNCHECKED] New law '{}' cannot be mutation-checked: {reason}.\\nHint: {SUPPORTED_LAW_FORMS}\\nRewrite '{}' in a supported form, or, if it truly cannot be evaluated, add '# unchecked: <why>' directly above 'law {}:' so reviewers see the exemption (it is stored in rusty-bends.lock and shown by RUSTY_BENDS_LIST_LAWS=1).",
                             report.law_name, report.law_name, report.law_name
@@ -12829,15 +13241,23 @@ pub fn run_mutation_checks_with_cache(
                     report.dropped_by_budget,
                     report.dropped_by_site_cap,
                 );
+                diagnostics::note_error(
+                    Diagnostic::detail("E_LAW_VACUOUS").with_law(&report.law_name),
+                );
                 return Err(format!(
                     "[E_LAW_VACUOUS] Law '{}' is vacuous: it caught 0 mutants across [{cone_str}] (survived {} mutants: {ops_str}){dropped}.\\nHint: Strengthen '{}' so it fails when its target function is broken.",
                     report.law_name, report.total_mutants, report.law_name
                 ));
             } else if let Some(marker) = unchecked_marker {
-                warnings.push(format!(
+                let msg = format!(
                     "RustyBends mutate [{}]: '# unchecked: {marker}' is unnecessary; the law is mutation-checkable, so remove the marker.",
                     report.law_name
-                ));
+                );
+                diagnostics::warn(
+                    Diagnostic::warning(diagnostics::W_UNCHECKED_MARKER_UNNEEDED, &msg)
+                        .with_law(&report.law_name),
+                );
+                warnings.push(msg);
             }
         }
 
@@ -18202,7 +18622,7 @@ law keep_same:
         };
         let mut warnings = Vec::new();
         emit_law_build_warnings(&law.name, &error_message, &mut warnings);
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
         for w in &warnings {
             assert!(!w.contains('\\n'), "warning must not contain newline: {w:?}");
             assert!(
@@ -18216,6 +18636,10 @@ law keep_same:
             "{warnings:?}"
         );
         assert!(warnings[2].contains("rustc:"), "{warnings:?}");
+        assert!(
+            warnings[3].ends_with("]:   explain: rusty-bends-laws --explain E_MUTANT_BUILD"),
+            "{warnings:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -19313,7 +19737,35 @@ fn infer_crate_root(verified_dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// \`--explain [CODE]\`: the long explanation of one error code, or every code with
+/// its one-line meaning when \`code\` is \`None\`.
+fn explain_cli(code: Option<&str>) -> Result<Vec<String>, (i32, String)> {
+    use rusty_bends_build::explain;
+    let list = || {
+        explain::codes()
+            .iter()
+            .map(|c| format!("{c:<28} {}", explain::summary(c).unwrap_or("")))
+            .collect::<Vec<_>>()
+    };
+    match code {
+        None => Ok(list()),
+        Some(code) => match explain::explain(code) {
+            Some(text) => Ok(text.lines().map(ToOwned::to_owned).collect()),
+            None => {
+                let mut msg = vec![format!("unknown error code '{code}'. Known codes:")];
+                msg.extend(list().into_iter().map(|l| format!("  {l}")));
+                Err((2, msg.join("\\n")))
+            }
+        },
+    }
+}
+
 fn run_cli(args: &[String]) -> Result<Vec<String>, (i32, String)> {
+    run_cli_unexplained(args)
+        .map_err(|(code, msg)| (code, rusty_bends_build::explain::with_explain(&msg)))
+}
+
+fn run_cli_unexplained(args: &[String]) -> Result<Vec<String>, (i32, String)> {
     let mut coverage_mode = false;
     let mut no_rust_scan = false;
     let mut crate_root: Option<PathBuf> = None;
@@ -19326,9 +19778,16 @@ fn run_cli(args: &[String]) -> Result<Vec<String>, (i32, String)> {
             "-h" | "--help" => {
                 return Ok(vec![
                     "Usage: rusty-bends-laws [--coverage [--crate-root DIR | --no-rust-scan]] [VERIFIED_DIR]".to_string(),
+                    "       rusty-bends-laws --explain [CODE]".to_string(),
                     "Lists every Bend 2 law as '<name>: <promise>', or with --coverage lists".to_string(),
                     "which emitted functions each law reaches and which laws name only uncalled functions.".to_string(),
+                    "--explain CODE prints what a build error code (such as E_LAW_VACUOUS) means,".to_string(),
+                    "how to fix it, and which shortcuts only hide it; --explain alone lists every code.".to_string(),
                 ]);
+            }
+            "--explain" => return explain_cli(args.get(i + 1).map(String::as_str)),
+            _ if arg.starts_with("--explain=") => {
+                return explain_cli(Some(&arg["--explain=".len()..]));
             }
             "--coverage" => coverage_mode = true,
             "--no-rust-scan" => no_rust_scan = true,
@@ -19497,6 +19956,62 @@ law order_fits_empty:
         assert!(!no_rust.iter().any(|l| l.contains("rust=")), "{no_rust:?}");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn cli_explain_prints_known_codes_in_any_spelling() {
+        let plain = run_cli(&args(&["--explain", "E_LAW_VACUOUS"])).unwrap();
+        assert!(plain[0].starts_with("E_LAW_VACUOUS: "), "{plain:?}");
+        assert!(plain.iter().any(|l| l == "What it means:"), "{plain:?}");
+        assert!(plain.iter().any(|l| l == "Do not:"), "{plain:?}");
+        assert_eq!(
+            run_cli(&args(&["--explain", "[E_LAW_VACUOUS]"])).unwrap(),
+            plain
+        );
+        assert_eq!(
+            run_cli(&args(&["--explain", "e_law_vacuous"])).unwrap(),
+            plain
+        );
+        assert_eq!(
+            run_cli(&args(&["--explain=[e_law_vacuous]"])).unwrap(),
+            plain
+        );
+    }
+
+    #[test]
+    fn cli_explain_rejects_unknown_codes_and_lists_known_ones() {
+        let (code, msg) = run_cli(&args(&["--explain", "E_NOT_A_CODE"])).unwrap_err();
+        assert_eq!(code, 2);
+        assert!(msg.contains("unknown error code 'E_NOT_A_CODE'"), "{msg}");
+        assert!(msg.contains("E_LAW_LOCK_TAMPERED"), "{msg}");
+
+        let listing = run_cli(&args(&["--explain"])).unwrap();
+        assert_eq!(listing.len(), rusty_bends_build::explain::codes().len());
+        assert!(
+            listing
+                .iter()
+                .any(|l| l.starts_with("E_LAW_FALSE ") && l.contains("lhs != rhs")),
+            "{listing:?}"
+        );
+
+        let help = run_cli(&args(&["--help"])).unwrap();
+        assert!(help.iter().any(|l| l.contains("--explain")), "{help:?}");
+    }
+
+    #[test]
+    fn cli_errors_end_with_an_explain_line() {
+        let missing = env::temp_dir().join(format!("rb_laws_bin_missing_{}", std::process::id()));
+        let (code, msg) = run_cli(&[missing.to_string_lossy().into_owned()]).unwrap_err();
+        assert_eq!(code, 1);
+        assert!(msg.starts_with("[E_NO_VERIFIED_DIR] Directory '"), "{msg}");
+        assert_eq!(
+            msg.lines().last(),
+            Some("  explain: rusty-bends-laws --explain E_NO_VERIFIED_DIR")
+        );
     }
 }
 `;
@@ -20879,6 +21394,1377 @@ def nat_align_down_le(a: Nat, bp: Nat) -> {Nat.is_le(Nat.mul(Nat.div(a, 1n+bp), 
   nat_add_le_r(Nat.mul(Nat.div(a2, 1n+bp2), 1n+bp2), Nat.mod(a2, 1n+bp2))
 `;
 
+  const buildCrateExplain = `//! Long-form explanations of the bracketed \`[E_...]\` error codes the build reports,
+//! shown by \`rusty-bends-laws --explain <CODE>\` (like \`rustc --explain\`).
+//!
+//! Each entry says what the error means, the usual fix, and, where one exists, the
+//! tempting shortcut that only hides the problem. Coding agents tend to do what error
+//! text tells them, so the "Do not" sections matter as much as the fixes.
+//!
+//! Every code the crate emits must have an entry here; a test scans the crate's own
+//! sources and fails \`cargo test\` when one is missing.
+
+/// Prefix of the line [\`with_explain\`] appends to an error message.
+pub const EXPLAIN_LINE_PREFIX: &str = "  explain: rusty-bends-laws --explain ";
+
+macro_rules! explanations {
+    ($( $code:literal : $summary:literal => $body:literal )*) => {
+        const CODES: &[&str] = &[$($code),*];
+        const ENTRIES: &[(&str, &str, &str)] = &[
+            $(($code, $summary, concat!($code, ": ", $summary, "\\n\\n", $body))),*
+        ];
+    };
+}
+
+explanations! {
+"E_LAW_VACUOUS": "a new law does not catch broken code, or never reaches its conclusion" =>
+"What it means:
+  Before a new law is sealed, RustyBends breaks the functions it depends on
+  (mutants) and evaluates the law on sampled inputs. Either no broken version
+  made the law fail (it caught 0 mutants), or no sampled input satisfied the
+  law's hypotheses, so its conclusion was never checked.
+
+Usual fix:
+  - 0 mutants caught: make the law say something the code could get wrong.
+    Quantify over inputs and compare against an independent statement:
+      # weak:   {inc(2n) == inc(2n) : Nat}
+      law inc_adds_one:
+        for n: Nat
+        {inc(n) == Nat.add(n, 1n) : Nat}
+  - Never reaches its conclusion: check that the hypotheses can hold together
+    (a law assuming something impossible proves nothing). Only if they hold
+    just for inputs outside the sampled pool, add '# unchecked: <specific why>'
+    above 'law <name>:' and say so to a human reviewer.
+
+Do not:
+  - Add '# unchecked:' to silence this. It does not apply to the 0-caught form,
+    and on contradictory hypotheses it hides a law that proves nothing.
+  - Delete the law, or weaken it further. RUSTY_BENDS_UPDATE_LAWS does not
+    bypass this check either.
+"
+
+"E_LAW_UNCHECKED": "a new law is in a form the mutation checker cannot evaluate" =>
+"What it means:
+  A new law uses a form RustyBends cannot evaluate on concrete inputs ('exs',
+  a 'where' refinement, a goal without '==', or a clause it cannot parse), so
+  nobody can confirm it catches broken code.
+
+Usual fix:
+  Rewrite it in a supported form: 'for x: T' binders, optional
+  '{a == b : T} ->' hypotheses, and an equality goal '{lhs == rhs : T}'.
+  A comparison becomes an equality on Bool:
+    law cap_respected:
+      for n: Nat
+      {Nat.is_le(clamp(n), 10n) == True{} : Bool}
+  If it truly cannot be evaluated, add '# unchecked: <specific why>' directly
+  above 'law <name>:'. It is stored in rusty-bends.lock and shown in the law
+  listing, so a human reviewer sees the exemption.
+
+Do not:
+  - Add '# unchecked:' with a vague reason when the law could be rewritten.
+  - Replace the law with a weaker evaluable one that promises less, or
+    delete it.
+"
+
+"E_LAW_FALSE": "a law is false for the current code: concrete inputs give lhs != rhs" =>
+"What it means:
+  Bend could not check a proof, so RustyBends evaluated the law with the
+  emitted Rust and found inputs where the two sides differ. The message shows
+  the inputs and both values. The code and the law disagree.
+
+Usual fix:
+  - Usually the function is wrong: fix it so the law holds for those inputs,
+    then for all inputs.
+  - If the law is unlocked and the specification really changed, revise the
+    law and its '# promise:' together.
+  - If the law is locked, the message says 'stop: the law is locked'. A locked
+    law is an agreed guarantee: fix the code, or ask a human whether the
+    guarantee should change.
+
+Do not:
+  - Edit the law to match whatever the code returns.
+  - Add a hypothesis that excludes the counterexample, or special-case the
+    reported inputs in the function.
+  - Delete the law, or move the function out of verified/.
+"
+
+"E_LAW_LOCK_TAMPERED": "a locked law was modified or deleted" =>
+"What it means:
+  rusty-bends.lock records a hash of every accepted law. A locked law's
+  statement no longer matches its hash (it was edited, weakened, renamed or
+  deleted), or a lock line is malformed. Comments, whitespace and import
+  aliases do not count; only the law itself does.
+
+Usual fix:
+  1. Look at the change: git diff verified/ rusty-bends.lock
+  2. Restore the original law statement (or the lock line).
+  3. If the guarantee really must change, that is a human decision. A human
+     runs 'RUSTY_BENDS_UPDATE_LAWS=<name> cargo check' for just that law and
+     reviews the diff of rusty-bends.lock before committing it.
+
+Do not:
+  - Run RUSTY_BENDS_UPDATE_LAWS=1 (or =<name>) yourself to re-seal the law.
+    That approves the weaker law without review.
+  - Hand-edit hashes in rusty-bends.lock, or delete the lock file.
+  - Rename the law, or move its code out of verified/, to dodge the lock.
+"
+
+"E_LAW_NO_PROMISE": "a new law has no '# promise:' comment above it" =>
+"What it means:
+  Every new law needs a plain-English '# promise:' line directly above
+  'law <name>:', so reviewers can read what it guarantees without reading
+  Bend. The text is stored in rusty-bends.lock and shown in the law listing.
+
+Usual fix:
+  Add one accurate sentence (and optionally a '# harm:' line) with no blank
+  line between it and the law:
+    # promise: a deposit never lowers the balance
+    # harm: customer funds could silently shrink
+    law deposit_monotone:
+      ...
+
+Do not:
+  - Write a vague or untrue promise ('works', 'law holds', 'TODO'). The promise
+    is what a human approves; it must say exactly what the law states.
+"
+
+"E_LAW_DUPLICATE": "two laws share a name" =>
+"What it means:
+  Two 'law' declarations (in one file or across verified/) have the same name.
+  rusty-bends.lock keys laws by name, so the second would silently shadow the
+  first.
+
+Usual fix:
+  Give the new law a different, descriptive name. If one copy is an
+  accidental duplicate of the other, keep the one that matches the lock.
+
+Do not:
+  - Delete or rename the copy that is already in rusty-bends.lock; that trips
+    E_LAW_LOCK_TAMPERED and drops a sealed guarantee.
+"
+
+"E_LAW_NOT_FOUND": "RUSTY_BENDS_UPDATE_LAWS names a law that does not exist" =>
+"What it means:
+  RUSTY_BENDS_UPDATE_LAWS=<name>[,<name>...] named a law that is neither in
+  verified/ nor in rusty-bends.lock.
+
+Usual fix:
+  Check the spelling against the law listing ('rusty-bends-laws [dir]'). Names
+  are exact and comma-separated, with no 'law' prefix.
+
+Do not:
+  - Switch to RUSTY_BENDS_UPDATE_LAWS=1 to get past it. That re-seals every
+    law, not just the one you meant.
+"
+
+"E_LAW_UPDATE_FORBIDDEN": "RUSTY_BENDS_UPDATE_LAWS is set in a build that forbids lock updates" =>
+"What it means:
+  RUSTY_BENDS_UPDATE_LAWS was set in a build with RUSTY_BENDS_FORBID_UPDATE=1
+  (usually CI). That build may not seal new laws, re-accept edited ones,
+  remove deleted ones, or reword lock comments. It stopped before reading or
+  writing rusty-bends.lock.
+
+Usual fix:
+  Unset RUSTY_BENDS_UPDATE_LAWS in that environment. Update the lock on a
+  developer machine (RUSTY_BENDS_UPDATE_LAWS=<name> cargo check, or =comments),
+  commit rusty-bends.lock, and have a human review its diff.
+
+Do not:
+  - Remove RUSTY_BENDS_FORBID_UPDATE from CI to get past it.
+  - Run the update in a CI step and commit its output without review.
+"
+
+"E_UNCHECKED_LIMIT": "more new '# unchecked:' markers than RUSTY_BENDS_MAX_UNCHECKED allows" =>
+"What it means:
+  More laws carry a new '# unchecked:' marker than RUSTY_BENDS_MAX_UNCHECKED
+  allows. A marker is new unless rusty-bends.lock already records it for the
+  same, unchanged law statement: a new law with a marker, a locked law that
+  gained one, or a re-accepted law whose statement changed. Each marker
+  exempts its law from the mutation check, so the build cannot show the law
+  catches broken code.
+
+Usual fix:
+  Rewrite the law in a form the mutation checker can evaluate ('for' binders,
+  '==' goals) and drop the marker. If it truly cannot be evaluated, have a
+  human accept it locally (RUSTY_BENDS_UPDATE_LAWS=<name> for a new law,
+  =comments for a locked one) and review the rusty-bends.lock diff. Once the
+  lock records the marker, it no longer counts.
+
+Do not:
+  - Raise or unset RUSTY_BENDS_MAX_UNCHECKED to get past it.
+  - Weaken the law so it no longer needs checking.
+"
+
+"E_BEND_CHECK_FAILED": "bend --check-only or --verdict rejected a file" =>
+"What it means:
+  The real Bend 2 checker failed on a .bend file: a type error, a proof that
+  does not check, a failed Lean '--verdict' cross-check, or 'SOME PROOFS FAIL'
+  in its output. If the message starts with 'no counterexample up to ...', the
+  law is probably true and the proof is what failed.
+
+Usual fix:
+  - Read Bend's own message below the code; it names the def and the goal.
+  - Fix the type error or complete the proof. BEND_GUIDE.md covers the
+    supported syntax; nat_lemmas.bend has ready-made Nat lemmas.
+  - Under BEND_VERDICT=require, a missing Lean install fails here too:
+    install Lean (elan) so '--verdict' can run.
+
+Do not:
+  - Set BEND_VERDICT=off, or change BEND_BIN / BEND_CHECK_FLAG /
+    BEND_VERDICT_FLAG, to skip the check.
+  - Mark the def '@unsafe' or 'def f?(...)' (rejected by E_UNCHECKED_DEF).
+  - Weaken or delete the law so its proof becomes trivial.
+"
+
+"E_BEND_NO_VERDICT": "bend exited 0 but did not print 'ALL PROOFS CHECK'" =>
+"What it means:
+  A zero exit status alone never counts as a proof. The 'bend' run succeeded
+  but its output lacked the 'ALL PROOFS CHECK' verdict line, so the binary or
+  the flags are not the real Bend 2 checker.
+
+Usual fix:
+  Point BEND_BIN at a real Bend 2 binary (or unset it to use ~/.bend/bin/bend)
+  and leave BEND_CHECK_FLAG / BEND_VERDICT_FLAG at --check-only / --verdict.
+
+Do not:
+  - Use a wrapper script or stub that prints 'ALL PROOFS CHECK'. That turns
+    off every proof in the build.
+"
+
+"E_BEND_MISSING": "the bend binary could not be run" =>
+"What it means:
+  RustyBends could not start 'bend' (not installed, not executable, or BEND_BIN
+  points to a missing file).
+
+Usual fix:
+  Install Bend 2 (2.0.40 or later) to ~/.bend/bin, put 'bend' on PATH, or set
+  BEND_BIN=/path/to/bend. Then rebuild.
+"
+
+"E_BEND_VERSION_MISMATCH": "the installed Bend does not match bend.pin" =>
+"What it means:
+  bend.pin (or BEND_PIN_VERSION) names a Bend version, and 'bend version'
+  reports a different one. Proofs are only trusted against the pinned checker.
+
+Usual fix:
+  Install the pinned Bend 2 release. If the project means to upgrade, change
+  bend.pin in its own commit, rebuild everything, and have it reviewed.
+
+Do not:
+  - Edit bend.pin or set BEND_PIN_VERSION to whatever happens to be installed
+    just to make this build pass.
+"
+
+"E_BEND_VERSION_QUERY": "a Bend version pin is set but 'bend version' failed" =>
+"What it means:
+  A version pin is active, and neither 'bend version' nor 'bend --version'
+  succeeded, so the installed version could not be compared with the pin.
+
+Usual fix:
+  Set BEND_BIN to a working Bend 2 binary and check that 'bend version' runs
+  in the same environment Cargo uses.
+
+Do not:
+  - Remove bend.pin / BEND_PIN_VERSION to get past a broken install. Dropping
+    the pin is a project decision, not a fix.
+"
+
+"E_UNCHECKED_DEF": "a def in verified/ is trusted by Bend without being checked" =>
+"What it means:
+  A def is '@unsafe', uses the 'def f?(...)' shorthand, or has a foreign body
+  ('import \\"file.c\\"'). Bend reads only its type, never its code, so it cannot
+  be part of a verified build.
+
+Usual fix:
+  Give it an ordinary checked body. If it is genuinely I/O or platform code,
+  implement it in the Rust shell instead and keep only pure logic in
+  verified/; no law may then claim anything about it.
+
+Do not:
+  - Keep a law about the function while moving its real code out of verified/.
+    The law would then cover code that does not ship.
+"
+
+"E_IMPORT_OUTSIDE_VERIFIED": "a .bend file imports something outside verified/" =>
+"What it means:
+  An 'import' reads a '../' path, an absolute path, a symlink out of the
+  directory, a non-.bend file, a missing file, or a BendHub package. The lock,
+  the checker and the emitter must all see the same files, so only
+  'import Base' and .bend files inside verified/ are allowed.
+
+Usual fix:
+  Copy the file into verified/ and import it by a path inside it:
+    import shared.bend as S
+
+Do not:
+  - Replace the import with an '@unsafe' or foreign stub of the same function.
+"
+
+"E_NAME_COLLISION": "two files or two types declare the same name" =>
+"What it means:
+  Bend gives each file its own namespace, but RustyBends emits all of
+  verified/ into one Rust module. Two top-level defs, types or laws in
+  different files, or two constructors of different types, share a name, so
+  one would replace the other.
+
+Usual fix:
+  Rename one of them (and its uses). Prefer renaming a def, type or
+  constructor over a law.
+
+Do not:
+  - Rename or delete a law that is already in rusty-bends.lock; that trips
+    E_LAW_LOCK_TAMPERED. Rename the def or type instead.
+"
+
+"E_EMIT_UNSUPPORTED_PATTERN": "a match pattern the Rust emitter cannot translate" =>
+"What it means:
+  A 'case' pattern is outside what the emitter supports: a nested Nat pattern
+  other than successor sugar, a Nat literal beyond u64, or a constructor
+  pattern with an invalid head.
+
+Usual fix:
+  Use the supported forms and nest a second match for anything deeper:
+    match n:
+      case 0n:
+        ...
+      case 1n+p:
+        ...
+  Constructor patterns are 'Ctor{a, b}'. If Bend accepts the form and you
+  believe the emitter should too, open an issue with a minimal reproducer.
+
+Do not:
+  - Move the function out of verified/ into hand-written Rust to avoid the
+    emitter. Its laws would then no longer cover the code that ships.
+"
+
+"E_EMIT_UNSUPPORTED": "an expression the Rust emitter cannot translate as written" =>
+"What it means:
+  The emitter met a construct it cannot turn into Rust in this position. The
+  message names it. Today this is a bitwise or shift operator ('.&.', '.|.',
+  '.^.', '<<', '>>') without a fixed-width type.
+
+Usual fix:
+  Add the fixed-width annotation the message suggests:
+    def low_bits(x: U32) -> U32:
+      (x .&. 255 : U32)
+
+Do not:
+  - Move the function out of verified/ to avoid the emitter.
+"
+
+"E_EMIT_SYNTAX": "a def header or type variant the emitter cannot parse" =>
+"What it means:
+  A def header or a type variant is malformed for the emitter: a missing ':'
+  or '(', an unclosed '(' or variant, or a parameter without a name.
+
+Usual fix:
+  Follow the header form 'def name(x: T, y: U) -> R:' and variant form
+  'Ctor{field: T}', and compare with BEND_GUIDE.md. Bend's own checker usually
+  reports the same problem with more detail.
+"
+
+"E_EMIT_EMPTY_BODY": "a runtime def has no body" =>
+"What it means:
+  A def that is not an erased proof or type helper has no body lines, so there
+  is nothing to emit.
+
+Usual fix:
+  Write the body on the lines below the header, indented under it. A body
+  that is not indented, or a stray blank header, is the usual cause.
+"
+
+"E_MUTANT_BUILD": "generated mutants did not compile (a RustyBends bug)" =>
+"What it means:
+  The mutation checker produced mutants of a law's functions that rustc
+  rejected, so the law could not be mutation-checked. This is a bug in
+  RustyBends, not in the law. It fails the build for new laws and is a
+  warning for locked laws.
+
+Usual fix:
+  Open an issue with a minimal .bend reproducer (neutral names) and the full
+  message, including the first failing mutant and the rustc error. Until it
+  is fixed, restating the function differently may avoid the bad mutant.
+
+Do not:
+  - Weaken, delete, or '# unchecked:' the law to make the error go away.
+"
+
+"E_NO_VERIFIED_DIR": "the verified directory does not exist" =>
+"What it means:
+  The directory passed to verify_and_emit / verify_dir (or to rusty-bends-laws)
+  does not exist or cannot be resolved. Relative paths are resolved from the
+  crate root, where build.rs runs.
+
+Usual fix:
+  Create the directory (usually 'verified/' next to Cargo.toml) with your .bend
+  files, or pass the correct path.
+"
+
+"E_NO_BEND_FILES": "the verified directory contains no .bend files" =>
+"What it means:
+  The verified directory exists but has no .bend files under it, so there is
+  nothing to check or emit.
+
+Usual fix:
+  Add the .bend files (or fix the path given to verify_and_emit /
+  rusty-bends-laws).
+
+Do not:
+  - Remove the rusty_bends_build call from build.rs, or add a placeholder file
+    while the real logic lives elsewhere.
+"
+
+"E_NAT_LEMMAS_WRITE": "write_nat_lemmas could not write nat_lemmas.bend" =>
+"What it means:
+  rusty_bends_build::write_nat_lemmas could not create the target directory or
+  write nat_lemmas.bend into it (permissions, a read-only checkout, or a bad
+  path).
+
+Usual fix:
+  Make the directory writable, or commit nat_lemmas.bend
+  (rusty_bends_build::NAT_LEMMAS_BEND) into verified/ yourself and drop the
+  write_nat_lemmas call.
+"
+}
+
+/// Normalizes \`code\` to the \`E_UPPER_CASE\` form: surrounding brackets and
+/// whitespace are ignored and letters are uppercased.
+fn normalize(code: &str) -> String {
+    code.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim()
+        .to_ascii_uppercase()
+}
+
+fn entry(code: &str) -> Option<&'static (&'static str, &'static str, &'static str)> {
+    let wanted = normalize(code);
+    ENTRIES.iter().find(|(c, _, _)| *c == wanted)
+}
+
+/// The long explanation of \`code\` (\`E_LAW_VACUOUS\`, \`[e_law_vacuous]\`, ...), or
+/// \`None\` when the code is unknown.
+pub fn explain(code: &str) -> Option<&'static str> {
+    entry(code).map(|(_, _, text)| *text)
+}
+
+/// The one-line meaning of \`code\`, or \`None\` when the code is unknown.
+pub fn summary(code: &str) -> Option<&'static str> {
+    entry(code).map(|(_, summary, _)| *summary)
+}
+
+/// Every documented error code, in the order \`--explain\` lists them.
+pub fn codes() -> &'static [&'static str] {
+    CODES
+}
+
+/// The bracketed \`[E_...]\` codes in \`text\`, in order of first appearance, without
+/// repeats. Codes need not be documented.
+pub fn bracketed_codes(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("[E_") {
+        let after = &rest[start + 1..];
+        let len = after
+            .find(|c: char| !(c.is_ascii_uppercase() || c == '_'))
+            .unwrap_or(after.len());
+        let code = &after[..len];
+        if after[len..].starts_with(']') && code.len() > 2 && !found.iter().any(|f| f == code) {
+            found.push(code.to_string());
+        }
+        rest = after;
+    }
+    found
+}
+
+/// Appends \`  explain: rusty-bends-laws --explain E_X\` to \`msg\` once for each
+/// documented code it reports, unless that line is already there. Existing text is
+/// kept as is, apart from trailing newlines.
+pub fn with_explain(msg: &str) -> String {
+    let missing: Vec<String> = bracketed_codes(msg)
+        .into_iter()
+        .filter(|code| explain(code).is_some())
+        .map(|code| format!("{EXPLAIN_LINE_PREFIX}{code}"))
+        .filter(|line| !msg.lines().any(|l| l == line))
+        .collect();
+    if missing.is_empty() {
+        return msg.to_string();
+    }
+    let mut out = msg.trim_end_matches(['\\n', '\\r']).to_string();
+    for line in missing {
+        out.push('\\n');
+        out.push_str(&line);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every source file of this crate that can report an error code. \`explain.rs\`
+    /// itself is left out: it names every code by design.
+    const SOURCES: &[(&str, &str)] = &[
+        ("lib.rs", include_str!("lib.rs")),
+        ("lock.rs", include_str!("lock.rs")),
+        ("emit.rs", include_str!("emit.rs")),
+        ("mutate.rs", include_str!("mutate.rs")),
+        ("law_test.rs", include_str!("law_test.rs")),
+        ("coverage.rs", include_str!("coverage.rs")),
+        (
+            "bin/rusty-bends-laws.rs",
+            include_str!("bin/rusty-bends-laws.rs"),
+        ),
+    ];
+
+    #[test]
+    fn every_emitted_error_code_has_an_explanation() {
+        let mut emitted = Vec::new();
+        for (file, text) in SOURCES {
+            for code in bracketed_codes(text) {
+                assert!(
+                    explain(&code).is_some(),
+                    "{file} reports [{code}] but explain.rs has no entry for it; add one"
+                );
+                if !emitted.contains(&code) {
+                    emitted.push(code);
+                }
+            }
+        }
+        for code in codes() {
+            assert!(
+                emitted.iter().any(|e| e == code),
+                "explain.rs documents {code}, which no source file reports; remove the entry"
+            );
+        }
+    }
+
+    #[test]
+    fn entries_are_complete_and_tight() {
+        assert_eq!(CODES.len(), ENTRIES.len());
+        for (code, summary, text) in ENTRIES {
+            assert!(code.starts_with("E_"), "{code}");
+            assert!(!summary.is_empty() && !summary.contains('\\n'), "{code}");
+            assert!(text.starts_with(&format!("{code}: {summary}\\n")), "{code}");
+            assert!(text.contains("What it means:"), "{code}");
+            assert!(text.contains("Usual fix:"), "{code}");
+            let lines = text.lines().count();
+            assert!((8..=32).contains(&lines), "{code} has {lines} lines");
+            assert_eq!(
+                CODES.iter().filter(|c| *c == code).count(),
+                1,
+                "{code} is listed twice"
+            );
+        }
+    }
+
+    #[test]
+    fn explain_accepts_brackets_and_any_case() {
+        let plain = explain("E_LAW_VACUOUS").expect("known code");
+        assert_eq!(explain("[E_LAW_VACUOUS]"), Some(plain));
+        assert_eq!(explain("e_law_vacuous"), Some(plain));
+        assert_eq!(explain(" [e_Law_Vacuous] "), Some(plain));
+        assert!(plain.contains("Do not:"));
+        assert_eq!(explain("E_NOPE"), None);
+        assert_eq!(explain(""), None);
+        assert!(summary("E_LAW_FALSE").is_some());
+    }
+
+    #[test]
+    fn with_explain_appends_one_line_per_distinct_code() {
+        let msg = "[E_LAW_FALSE] law a is FALSE\\n  x = 1\\n\\n[E_LAW_FALSE] law b is FALSE\\n\\n[E_BEND_CHECK_FAILED] 'bend f --check-only' failed:\\nout\\n";
+        let out = with_explain(msg);
+        assert!(out.starts_with(msg.trim_end()));
+        let tail: Vec<&str> = out.lines().rev().take(2).collect();
+        assert_eq!(
+            tail,
+            vec![
+                "  explain: rusty-bends-laws --explain E_BEND_CHECK_FAILED",
+                "  explain: rusty-bends-laws --explain E_LAW_FALSE",
+            ]
+        );
+        assert_eq!(out.matches("--explain E_LAW_FALSE").count(), 1);
+        // Idempotent, and untouched when no documented code is present.
+        assert_eq!(with_explain(&out), out);
+        assert_eq!(with_explain("plain failure"), "plain failure");
+        assert_eq!(
+            with_explain("rustc: error[E0308]: mismatched types"),
+            "rustc: error[E0308]: mismatched types"
+        );
+    }
+}
+`;
+
+  const buildCrateDiagnostics = `//! Machine-readable build diagnostics (\`RUSTY_BENDS_DIAGNOSTICS=json\`).
+//!
+//! With the variable unset nothing here does anything: every recording call is a
+//! no-op and the human-readable output is unchanged. With \`json\`, one build run
+//! collects every error and RustyBends warning and writes them to
+//! \`$OUT_DIR/rusty-bends-diagnostics.jsonl\`, one JSON object per line.
+//!
+//! Errors still travel up the pipeline as formatted strings. The site that builds
+//! one may also call [\`note_error\`] with the structured parts it knows (law, file,
+//! counterexample, ...). When the run ends, the final error string is split into
+//! one diagnostic per \`[E_CODE]\` block, and each block takes the fields of the next
+//! noted detail with the same code, in order. The \`message\` is always the full
+//! human text, exactly as printed.
+//!
+//! Schema version 1. Fields may be added in later versions but are never renamed or
+//! removed. \`version\`, \`severity\`, \`code\` and \`message\` are always present; any
+//! other field is left out when unknown.
+
+use std::cell::RefCell;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Name of the diagnostics file written into \`OUT_DIR\`.
+pub const DIAGNOSTICS_FILE: &str = "rusty-bends-diagnostics.jsonl";
+
+/// Version of the JSON schema written in every record's \`version\` field.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Code for an error whose text carries no \`[E_...]\` code (an I/O error, say).
+pub const UNCLASSIFIED_CODE: &str = "E_UNCLASSIFIED";
+
+/// \`--verdict\` was skipped because no Lean kernel is available.
+pub const W_VERDICT_SKIPPED: &str = "W_VERDICT_SKIPPED";
+/// A locked law has no \`# promise:\` comment.
+pub const W_LAW_PROMISE_MISSING: &str = "W_LAW_PROMISE_MISSING";
+/// A locked law's \`# promise:\` comment was removed.
+pub const W_LAW_PROMISE_REMOVED: &str = "W_LAW_PROMISE_REMOVED";
+/// A locked law's \`# promise:\` wording changed (its lock hash did not).
+pub const W_LAW_PROMISE_CHANGED: &str = "W_LAW_PROMISE_CHANGED";
+/// A locked law gained a \`# promise:\` comment.
+pub const W_LAW_PROMISE_ADDED: &str = "W_LAW_PROMISE_ADDED";
+/// A new law that cannot be mutation-checked was accepted by its \`# unchecked:\` marker.
+pub const W_LAW_UNCHECKED_ACCEPTED: &str = "W_LAW_UNCHECKED_ACCEPTED";
+/// A law carries an \`# unchecked:\` marker although it is mutation-checkable.
+pub const W_UNCHECKED_MARKER_UNNEEDED: &str = "W_UNCHECKED_MARKER_UNNEEDED";
+
+/// Whether a build writes machine-readable diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiagnosticsMode {
+    /// No diagnostics file (default).
+    #[default]
+    Off,
+    /// Write \`$OUT_DIR/rusty-bends-diagnostics.jsonl\`.
+    Json,
+}
+
+impl DiagnosticsMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "json" | "jsonl" => Self::Json,
+            _ => Self::Off,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+impl Severity {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+        }
+    }
+}
+
+/// Concrete inputs on which a law's two sides disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CounterexampleInfo {
+    /// \`(variable, value)\` pairs, in the law's \`for\` order.
+    pub binds: Vec<(String, String)>,
+    /// Value of the left-hand side.
+    pub lhs: String,
+    /// Value of the right-hand side.
+    pub rhs: String,
+    /// Left-hand side expression with the values substituted.
+    pub lhs_expr: String,
+    /// Right-hand side expression with the values substituted.
+    pub rhs_expr: String,
+}
+
+/// One diagnostic record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub code: String,
+    pub message: String,
+    pub file: Option<PathBuf>,
+    /// 1-based line number in \`file\`.
+    pub line: Option<usize>,
+    pub law: Option<String>,
+    pub function: Option<String>,
+    pub counterexample: Option<CounterexampleInfo>,
+}
+
+impl Diagnostic {
+    fn new(severity: Severity, code: &str, message: &str) -> Self {
+        Self {
+            severity,
+            code: code.to_string(),
+            message: message.to_string(),
+            file: None,
+            line: None,
+            law: None,
+            function: None,
+            counterexample: None,
+        }
+    }
+
+    pub fn warning(code: &str, message: &str) -> Self {
+        Self::new(Severity::Warning, code, message)
+    }
+
+    pub fn error(code: &str, message: &str) -> Self {
+        Self::new(Severity::Error, code, message)
+    }
+
+    /// Structured parts of an error whose text is returned up the pipeline; see
+    /// [\`note_error\`].
+    pub fn detail(code: &str) -> Self {
+        Self::new(Severity::Error, code, "")
+    }
+
+    pub fn with_file(mut self, file: &Path) -> Self {
+        self.file = Some(file.to_path_buf());
+        self
+    }
+
+    pub fn with_line(mut self, line: usize) -> Self {
+        self.line = Some(line);
+        self
+    }
+
+    pub fn with_law(mut self, law: &str) -> Self {
+        self.law = Some(law.to_string());
+        self
+    }
+
+    pub fn with_function(mut self, function: &str) -> Self {
+        self.function = Some(function.to_string());
+        self
+    }
+
+    pub fn with_counterexample(mut self, ce: CounterexampleInfo) -> Self {
+        self.counterexample = Some(ce);
+        self
+    }
+
+    /// One JSON object (no trailing newline). \`file\` is written relative to
+    /// \`crate_root\` when it lies under it.
+    pub fn to_json(&self, crate_root: Option<&Path>) -> String {
+        let mut out = format!(
+            "{{\\"version\\":{SCHEMA_VERSION},\\"severity\\":{},\\"code\\":{},\\"message\\":{}",
+            json_string(self.severity.as_str()),
+            json_string(&self.code),
+            json_string(&self.message)
+        );
+        if let Some(file) = &self.file {
+            let shown = crate_root
+                .and_then(|root| file.strip_prefix(root).ok())
+                .unwrap_or(file);
+            out.push_str(",\\"file\\":");
+            out.push_str(&json_string(&shown.to_string_lossy()));
+        }
+        if let Some(line) = self.line {
+            out.push_str(&format!(",\\"line\\":{line}"));
+        }
+        if let Some(law) = &self.law {
+            out.push_str(",\\"law\\":");
+            out.push_str(&json_string(law));
+        }
+        if let Some(function) = &self.function {
+            out.push_str(",\\"function\\":");
+            out.push_str(&json_string(function));
+        }
+        if let Some(ce) = &self.counterexample {
+            let binds: Vec<String> = ce
+                .binds
+                .iter()
+                .map(|(name, value)| {
+                    format!(
+                        "{{\\"name\\":{},\\"value\\":{}}}",
+                        json_string(name),
+                        json_string(value)
+                    )
+                })
+                .collect();
+            out.push_str(&format!(
+                ",\\"counterexample\\":{{\\"binds\\":[{}],\\"lhs\\":{},\\"rhs\\":{},\\"lhs_expr\\":{},\\"rhs_expr\\":{}}}",
+                binds.join(","),
+                json_string(&ce.lhs),
+                json_string(&ce.rhs),
+                json_string(&ce.lhs_expr),
+                json_string(&ce.rhs_expr)
+            ));
+        }
+        out.push('}');
+        out
+    }
+}
+
+/// \`s\` as a JSON string literal: quotes, backslashes and control characters are
+/// escaped; everything else (non-ASCII included) passes through as UTF-8.
+pub fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\\\\""),
+            '\\\\' => out.push_str("\\\\\\\\"),
+            '\\n' => out.push_str("\\\\n"),
+            '\\r' => out.push_str("\\\\r"),
+            '\\t' => out.push_str("\\\\t"),
+            '\\u{08}' => out.push_str("\\\\b"),
+            '\\u{0c}' => out.push_str("\\\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[derive(Default)]
+struct Sink {
+    depth: usize,
+    warnings: Vec<Diagnostic>,
+    error_details: Vec<Diagnostic>,
+    sources: Vec<PathBuf>,
+}
+
+thread_local! {
+    static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
+}
+
+fn with_sink(f: impl FnOnce(&mut Sink)) {
+    SINK.with(|cell| {
+        if let Some(sink) = cell.borrow_mut().as_mut() {
+            f(sink);
+        }
+    });
+}
+
+/// True while a \`json\` diagnostics run is collecting on this thread.
+pub fn is_active() -> bool {
+    SINK.with(|cell| cell.borrow().is_some())
+}
+
+/// Records a RustyBends warning (already printed as text by the caller).
+pub fn warn(diagnostic: Diagnostic) {
+    with_sink(|sink| sink.warnings.push(diagnostic));
+}
+
+/// Records the structured parts of an error that is about to be returned as text.
+/// The first \`[code]\` block of the final error that has not taken a detail yet
+/// takes this one's fields.
+pub fn note_error(detail: Diagnostic) {
+    with_sink(|sink| sink.error_details.push(detail));
+}
+
+/// The \`.bend\` files of this run, used to find the line of a \`law\` or \`def\`
+/// that a diagnostic names without one.
+pub fn set_sources(files: &[PathBuf]) {
+    with_sink(|sink| sink.sources = files.to_vec());
+}
+
+/// The \`[E_CODE]\` at the start of \`text\`, if any.
+pub fn code_of(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let code = &rest[..end];
+    let valid = code.len() > 2
+        && code.starts_with("E_")
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    valid.then_some(code)
+}
+
+/// Splits a final error string into one \`(code, message)\` per \`[E_CODE]\` block.
+/// Text before the first block belongs to the first block's message; text with no
+/// code at all becomes one [\`UNCLASSIFIED_CODE\`] block.
+pub fn split_error_blocks(err: &str) -> Vec<(String, String)> {
+    let mut blocks: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut preface: Vec<&str> = Vec::new();
+    for line in err.lines() {
+        if let Some(code) = code_of(line) {
+            let mut lines = std::mem::take(&mut preface);
+            lines.push(line);
+            blocks.push((code.to_string(), lines));
+        } else if let Some((_, lines)) = blocks.last_mut() {
+            lines.push(line);
+        } else {
+            preface.push(line);
+        }
+    }
+    if blocks.is_empty() {
+        return vec![(UNCLASSIFIED_CODE.to_string(), err.trim_end().to_string())];
+    }
+    blocks
+        .into_iter()
+        .map(|(code, lines)| (code, lines.join("\\n").trim().to_string()))
+        .collect()
+}
+
+/// 1-based line of the top-level \`law <name>\` (or \`def <name>\`) declaration.
+fn find_declaration(text: &str, keyword: &str, name: &str) -> Option<usize> {
+    text.lines().enumerate().find_map(|(idx, raw)| {
+        let rest = raw.strip_prefix(keyword)?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let found = rest
+            .trim_start()
+            .split(|c: char| c == '(' || c == ':' || c == '<' || c.is_whitespace())
+            .next()?;
+        (found == name).then_some(idx + 1)
+    })
+}
+
+/// Fills in \`file\` / \`line\` of a diagnostic that names a law or function but not
+/// where it is declared.
+fn locate(diagnostic: &mut Diagnostic, sources: &[PathBuf]) {
+    if diagnostic.line.is_some() {
+        return;
+    }
+    let target = match (&diagnostic.law, &diagnostic.function) {
+        (Some(law), _) => ("law", law.clone()),
+        (None, Some(function)) => ("def", function.clone()),
+        (None, None) => return,
+    };
+    let candidates: Vec<PathBuf> = match &diagnostic.file {
+        Some(file) => vec![file.clone()],
+        None => sources.to_vec(),
+    };
+    for file in candidates {
+        let Ok(text) = fs::read_to_string(&file) else {
+            continue;
+        };
+        if let Some(line) = find_declaration(&text, target.0, &target.1) {
+            diagnostic.file = Some(file);
+            diagnostic.line = Some(line);
+            return;
+        }
+    }
+}
+
+/// Builds the final diagnostic list: warnings in the order they were printed,
+/// then one error per \`[E_CODE]\` block of \`err\`, enriched by the noted details.
+fn assemble(sink: Sink, err: Option<&str>) -> Vec<Diagnostic> {
+    let Sink {
+        warnings,
+        mut error_details,
+        sources,
+        ..
+    } = sink;
+    let mut out = warnings;
+    if let Some(err) = err {
+        for (code, message) in split_error_blocks(err) {
+            let mut diagnostic = match error_details.iter().position(|d| d.code == code) {
+                Some(idx) => error_details.remove(idx),
+                None => Diagnostic::detail(&code),
+            };
+            diagnostic.severity = Severity::Error;
+            diagnostic.message = message;
+            out.push(diagnostic);
+        }
+    }
+    for diagnostic in &mut out {
+        locate(diagnostic, &sources);
+    }
+    out
+}
+
+/// Renders \`diagnostics\` as JSON Lines (empty string when there are none).
+pub fn render_jsonl(diagnostics: &[Diagnostic], crate_root: Option<&Path>) -> String {
+    diagnostics
+        .iter()
+        .map(|d| format!("{}\\n", d.to_json(crate_root)))
+        .collect()
+}
+
+/// Clears the sink when the outermost collecting call ends, even on panic.
+struct SinkGuard;
+
+impl Drop for SinkGuard {
+    fn drop(&mut self) {
+        SINK.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some(sink) = slot.as_mut() {
+                sink.depth = sink.depth.saturating_sub(1);
+                if sink.depth == 0 {
+                    *slot = None;
+                }
+            }
+        });
+    }
+}
+
+/// Runs \`body\`, and with \`mode == Json\` writes every diagnostic it produced to
+/// \`out_dir/rusty-bends-diagnostics.jsonl\` (rewritten each run, empty when clean)
+/// and prints its absolute path as a \`cargo:warning\`. Nested calls collect into the
+/// outermost one.
+pub fn collect<T>(
+    mode: DiagnosticsMode,
+    out_dir: &Path,
+    crate_root: Option<&Path>,
+    body: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    if mode == DiagnosticsMode::Off {
+        return body();
+    }
+    let outermost = SINK.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let sink = slot.get_or_insert_with(Sink::default);
+        sink.depth += 1;
+        sink.depth == 1
+    });
+    let guard = SinkGuard;
+    let result = body();
+    if outermost {
+        // Taking the sink resets its depth to 0, so the guard below clears it.
+        let sink = SINK.with(|cell| cell.borrow_mut().as_mut().map(std::mem::take));
+        if let Some(sink) = sink {
+            let diagnostics = assemble(sink, result.as_ref().err().map(String::as_str));
+            write_file(out_dir, crate_root, &diagnostics);
+        }
+    }
+    drop(guard);
+    result
+}
+
+fn write_file(out_dir: &Path, crate_root: Option<&Path>, diagnostics: &[Diagnostic]) {
+    let path = out_dir.join(DIAGNOSTICS_FILE);
+    let shown = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+    let written = fs::create_dir_all(out_dir)
+        .and_then(|()| fs::write(&path, render_jsonl(diagnostics, crate_root)));
+    match written {
+        Ok(()) => println!("cargo:warning=RustyBends diagnostics: {}", shown.display()),
+        Err(e) => println!(
+            "cargo:warning=RustyBends diagnostics: failed to write {}: {e}",
+            shown.display()
+        ),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod json_test {
+    //! A minimal JSON parser for asserting on diagnostics output in tests.
+
+    use std::collections::BTreeMap;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Json {
+        Null,
+        Bool(bool),
+        Num(f64),
+        Str(String),
+        Arr(Vec<Json>),
+        Obj(BTreeMap<String, Json>),
+    }
+
+    impl Json {
+        pub fn get(&self, key: &str) -> Option<&Json> {
+            match self {
+                Json::Obj(map) => map.get(key),
+                _ => None,
+            }
+        }
+
+        pub fn str(&self) -> Option<&str> {
+            match self {
+                Json::Str(s) => Some(s),
+                _ => None,
+            }
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Json, String> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut pos = 0;
+        let value = parse_value(&chars, &mut pos)?;
+        skip_ws(&chars, &mut pos);
+        if pos != chars.len() {
+            return Err(format!("trailing input at {pos}"));
+        }
+        Ok(value)
+    }
+
+    fn skip_ws(c: &[char], pos: &mut usize) {
+        while *pos < c.len() && matches!(c[*pos], ' ' | '\\t' | '\\n' | '\\r') {
+            *pos += 1;
+        }
+    }
+
+    fn expect(c: &[char], pos: &mut usize, want: char) -> Result<(), String> {
+        if c.get(*pos) == Some(&want) {
+            *pos += 1;
+            Ok(())
+        } else {
+            Err(format!("expected '{want}' at {pos}"))
+        }
+    }
+
+    fn parse_value(c: &[char], pos: &mut usize) -> Result<Json, String> {
+        skip_ws(c, pos);
+        match c.get(*pos) {
+            Some('{') => {
+                *pos += 1;
+                let mut map = BTreeMap::new();
+                skip_ws(c, pos);
+                if c.get(*pos) == Some(&'}') {
+                    *pos += 1;
+                    return Ok(Json::Obj(map));
+                }
+                loop {
+                    skip_ws(c, pos);
+                    let key = parse_string(c, pos)?;
+                    skip_ws(c, pos);
+                    expect(c, pos, ':')?;
+                    let value = parse_value(c, pos)?;
+                    if map.insert(key.clone(), value).is_some() {
+                        return Err(format!("duplicate key {key}"));
+                    }
+                    skip_ws(c, pos);
+                    match c.get(*pos) {
+                        Some(',') => *pos += 1,
+                        Some('}') => {
+                            *pos += 1;
+                            return Ok(Json::Obj(map));
+                        }
+                        _ => return Err(format!("bad object at {pos}")),
+                    }
+                }
+            }
+            Some('[') => {
+                *pos += 1;
+                let mut items = Vec::new();
+                skip_ws(c, pos);
+                if c.get(*pos) == Some(&']') {
+                    *pos += 1;
+                    return Ok(Json::Arr(items));
+                }
+                loop {
+                    items.push(parse_value(c, pos)?);
+                    skip_ws(c, pos);
+                    match c.get(*pos) {
+                        Some(',') => *pos += 1,
+                        Some(']') => {
+                            *pos += 1;
+                            return Ok(Json::Arr(items));
+                        }
+                        _ => return Err(format!("bad array at {pos}")),
+                    }
+                }
+            }
+            Some('"') => parse_string(c, pos).map(Json::Str),
+            Some('t') if c[*pos..].starts_with(&['t', 'r', 'u', 'e']) => {
+                *pos += 4;
+                Ok(Json::Bool(true))
+            }
+            Some('f') if c[*pos..].starts_with(&['f', 'a', 'l', 's', 'e']) => {
+                *pos += 5;
+                Ok(Json::Bool(false))
+            }
+            Some('n') if c[*pos..].starts_with(&['n', 'u', 'l', 'l']) => {
+                *pos += 4;
+                Ok(Json::Null)
+            }
+            Some(ch) if *ch == '-' || ch.is_ascii_digit() => {
+                let start = *pos;
+                while *pos < c.len() && matches!(c[*pos], '-' | '+' | '.' | 'e' | 'E' | '0'..='9') {
+                    *pos += 1;
+                }
+                let s: String = c[start..*pos].iter().collect();
+                s.parse().map(Json::Num).map_err(|e| format!("{s}: {e}"))
+            }
+            _ => Err(format!("unexpected input at {pos}")),
+        }
+    }
+
+    fn parse_string(c: &[char], pos: &mut usize) -> Result<String, String> {
+        expect(c, pos, '"')?;
+        let mut out = String::new();
+        loop {
+            let ch = *c.get(*pos).ok_or("unterminated string")?;
+            *pos += 1;
+            match ch {
+                '"' => return Ok(out),
+                '\\\\' => {
+                    let esc = *c.get(*pos).ok_or("bad escape")?;
+                    *pos += 1;
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\\\' => out.push('\\\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\\u{08}'),
+                        'f' => out.push('\\u{0c}'),
+                        'n' => out.push('\\n'),
+                        'r' => out.push('\\r'),
+                        't' => out.push('\\t'),
+                        'u' => {
+                            let hex: String =
+                                c.get(*pos..*pos + 4).ok_or("bad \\\\u")?.iter().collect();
+                            *pos += 4;
+                            let n = u32::from_str_radix(&hex, 16).map_err(|e| e.to_string())?;
+                            out.push(char::from_u32(n).ok_or("bad code point")?);
+                        }
+                        other => return Err(format!("bad escape \\\\{other}")),
+                    }
+                }
+                c if (c as u32) < 0x20 => return Err("raw control char in string".to_string()),
+                c => out.push(c),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::json_test::{parse, Json};
+    use super::*;
+
+    #[test]
+    fn json_string_escapes_quotes_backslashes_and_control_chars() {
+        assert_eq!(json_string("plain"), "\\"plain\\"");
+        assert_eq!(json_string("a\\"b"), "\\"a\\\\\\"b\\"");
+        assert_eq!(json_string("C:\\\\dir"), "\\"C:\\\\\\\\dir\\"");
+        assert_eq!(json_string("l1\\nl2\\r\\tx"), "\\"l1\\\\nl2\\\\r\\\\tx\\"");
+        assert_eq!(json_string("\\u{08}\\u{0c}"), "\\"\\\\b\\\\f\\"");
+        assert_eq!(json_string("\\u{1b}[31m\\u{0}"), "\\"\\\\u001b[31m\\\\u0000\\"");
+        assert_eq!(json_string("\\u{1f}"), "\\"\\\\u001f\\"");
+        // Non-ASCII passes through as UTF-8, including characters JSON allows raw.
+        assert_eq!(json_string("— ✗ λ 🦀"), "\\"— ✗ λ 🦀\\"");
+        assert_eq!(json_string("\\u{7f}"), "\\"\\u{7f}\\"");
+        for s in [
+            "a\\"b\\\\c\\n\\u{1}\\u{1f} — 🦀",
+            "",
+            "\\\\\\\\\\"\\"",
+            "[E_LAW_FALSE] law x is FALSE",
+        ] {
+            assert_eq!(
+                parse(&json_string(s)).unwrap(),
+                Json::Str(s.to_string()),
+                "{s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostic_json_omits_unknown_fields_and_relativizes_file() {
+        let bare = Diagnostic::error("E_NO_BEND_FILES", "none found");
+        assert_eq!(
+            bare.to_json(None),
+            "{\\"version\\":1,\\"severity\\":\\"error\\",\\"code\\":\\"E_NO_BEND_FILES\\",\\"message\\":\\"none found\\"}"
+        );
+        let root = Path::new("/work/app");
+        let full = Diagnostic::warning(W_VERDICT_SKIPPED, "skipped")
+            .with_file(&root.join("verified/x.bend"))
+            .with_line(12)
+            .with_law("l")
+            .with_function("f")
+            .with_counterexample(CounterexampleInfo {
+                binds: vec![("a".to_string(), "3".to_string())],
+                lhs: "4".to_string(),
+                rhs: "5".to_string(),
+                lhs_expr: "f(3)".to_string(),
+                rhs_expr: "5".to_string(),
+            });
+        assert_eq!(
+            full.to_json(Some(root)),
+            "{\\"version\\":1,\\"severity\\":\\"warning\\",\\"code\\":\\"W_VERDICT_SKIPPED\\",\\"message\\":\\"skipped\\",\\"file\\":\\"verified/x.bend\\",\\"line\\":12,\\"law\\":\\"l\\",\\"function\\":\\"f\\",\\"counterexample\\":{\\"binds\\":[{\\"name\\":\\"a\\",\\"value\\":\\"3\\"}],\\"lhs\\":\\"4\\",\\"rhs\\":\\"5\\",\\"lhs_expr\\":\\"f(3)\\",\\"rhs_expr\\":\\"5\\"}}"
+        );
+        // A file outside the crate root stays as given.
+        let outside = Diagnostic::error("E_X", "m").with_file(Path::new("/elsewhere/y.bend"));
+        assert!(outside
+            .to_json(Some(root))
+            .contains("\\"file\\":\\"/elsewhere/y.bend\\""));
+    }
+
+    #[test]
+    fn split_error_blocks_keeps_full_text_per_code() {
+        let err = "law a: no counterexample up to 3 (5 cases checked)\\n\\n[E_BEND_CHECK_FAILED] 'bend x --check-only' failed:\\nout\\n[E_LAW_FALSE] law b is FALSE\\n  x = 1\\n\\n";
+        let blocks = split_error_blocks(err);
+        assert_eq!(
+            blocks,
+            vec![
+                (
+                    "E_BEND_CHECK_FAILED".to_string(),
+                    "law a: no counterexample up to 3 (5 cases checked)\\n\\n[E_BEND_CHECK_FAILED] 'bend x --check-only' failed:\\nout".to_string()
+                ),
+                (
+                    "E_LAW_FALSE".to_string(),
+                    "[E_LAW_FALSE] law b is FALSE\\n  x = 1".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            split_error_blocks("No such file or directory (os error 2)"),
+            vec![(
+                UNCLASSIFIED_CODE.to_string(),
+                "No such file or directory (os error 2)".to_string()
+            )]
+        );
+        assert_eq!(code_of("[E_X1] m"), Some("E_X1"));
+        assert_eq!(code_of("[e_lower] m"), None);
+        assert_eq!(code_of("[W_X] m"), None);
+        assert_eq!(code_of("x [E_X] m"), None);
+    }
+
+    #[test]
+    fn collect_is_inert_when_off_and_nests_when_on() {
+        let dir = std::env::temp_dir().join(format!(
+            "rb_diag_unit_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let off: Result<(), String> = collect(DiagnosticsMode::Off, &dir, None, || {
+            assert!(!is_active());
+            warn(Diagnostic::warning("W_X", "ignored"));
+            Err("[E_X] boom".to_string())
+        });
+        assert!(off.is_err());
+        assert!(!dir.join(DIAGNOSTICS_FILE).exists());
+
+        let on: Result<(), String> = collect(DiagnosticsMode::Json, &dir, None, || {
+            warn(Diagnostic::warning("W_X", "outer"));
+            collect(DiagnosticsMode::Json, &dir, None, || {
+                note_error(Diagnostic::detail("E_Y").with_law("second"));
+                note_error(Diagnostic::detail("E_Y").with_law("first"));
+                Ok(())
+            })?;
+            Err("[E_Y] one\\n\\n[E_Y] two".to_string())
+        });
+        assert!(on.is_err());
+        assert!(
+            !is_active(),
+            "sink must be cleared after the outermost call"
+        );
+        let text = fs::read_to_string(dir.join(DIAGNOSTICS_FILE)).unwrap();
+        let records: Vec<Json> = text.lines().map(|l| parse(l).unwrap()).collect();
+        assert_eq!(records.len(), 3, "{text}");
+        assert_eq!(records[0].get("code").and_then(Json::str), Some("W_X"));
+        assert_eq!(
+            records[1].get("message").and_then(Json::str),
+            Some("[E_Y] one")
+        );
+        assert_eq!(records[1].get("law").and_then(Json::str), Some("second"));
+        assert_eq!(records[2].get("law").and_then(Json::str), Some("first"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+`;
+
   return [
     {
       path: 'rusty-bends-build/Cargo.toml',
@@ -20929,9 +22815,21 @@ def nat_align_down_le(a: Nat, bp: Nat) -> {Nat.is_le(Nat.mul(Nat.div(a, 1n+bp), 
       content: buildCrateCoverage,
     },
     {
+      path: 'rusty-bends-build/src/explain.rs',
+      language: 'rust',
+      summary: 'Long-form explanations of every [E_...] build error code, shown by rusty-bends-laws --explain.',
+      content: buildCrateExplain,
+    },
+    {
+      path: 'rusty-bends-build/src/diagnostics.rs',
+      language: 'rust',
+      summary: 'Opt-in RUSTY_BENDS_DIAGNOSTICS=json writer: one versioned JSON record per build error or warning.',
+      content: buildCrateDiagnostics,
+    },
+    {
       path: 'rusty-bends-build/src/bin/rusty-bends-laws.rs',
       language: 'rust',
-      summary: 'CLI binary that prints every law as name: promise for PR descriptions.',
+      summary: 'CLI binary that prints every law as name: promise, law coverage, and --explain for error codes.',
       content: buildCrateLawsBin,
     },
     {

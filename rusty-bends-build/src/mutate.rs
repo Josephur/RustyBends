@@ -13,6 +13,7 @@
 //! without `==`) fails with `[E_LAW_UNCHECKED]` unless it carries an explicit
 //! `# unchecked: <reason>` marker (Issue #14). Locked laws only warn.
 
+use crate::diagnostics::{self, Diagnostic};
 use crate::emit::{
     collect_law_source_slices, emit_items_to_rust, leading_indent, parse_book_items,
     split_case_arm, split_last_additive, split_top_level, split_top_level_once, CtorInfo, Def,
@@ -519,10 +520,17 @@ pub fn run_mutation_checks_with_cache(
     for (idx, report) in reports.iter().enumerate() {
         let is_locked = prepared[idx].is_locked;
         if let Some(ref build_err) = build_errors[idx] {
+            let code = diagnostics::code_of(build_err).unwrap_or(diagnostics::UNCLASSIFIED_CODE);
             if is_locked {
+                let first = warnings.len();
                 emit_law_build_warnings(&report.law_name, build_err, &mut warnings);
+                diagnostics::warn(
+                    Diagnostic::warning(code, &warnings[first..].join("\n"))
+                        .with_law(&report.law_name),
+                );
                 continue;
             }
+            diagnostics::note_error(Diagnostic::detail(code).with_law(&report.law_name));
             return Err(build_err.clone());
         }
 
@@ -534,17 +542,30 @@ pub fn run_mutation_checks_with_cache(
         if !is_locked {
             if let Some(ref reason) = report.skipped_reason {
                 if reason.starts_with(VACUOUS_BASELINE_REASON) && unchecked_marker.is_none() {
+                    diagnostics::note_error(
+                        Diagnostic::detail("E_LAW_VACUOUS").with_law(&report.law_name),
+                    );
                     return Err(format!(
                         "[E_LAW_VACUOUS] Law '{}' is vacuous on the sampled inputs: {reason}, so it never reaches its conclusion and no mutant result means anything.\nHint: check that the hypotheses of '{}' can hold together (a law that assumes something impossible proves nothing). If they only hold for inputs outside the sampled pool, add '# unchecked: <why>' directly above 'law {}:'.",
                         report.law_name, report.law_name, report.law_name
                     ));
                 }
                 match unchecked_marker {
-                    Some(marker) => warnings.push(format!(
-                        "RustyBends mutate [{}]: UNCHECKED ({reason}); accepted by '# unchecked: {marker}'",
-                        report.law_name
-                    )),
+                    Some(marker) => {
+                        let msg = format!(
+                            "RustyBends mutate [{}]: UNCHECKED ({reason}); accepted by '# unchecked: {marker}'",
+                            report.law_name
+                        );
+                        diagnostics::warn(
+                            Diagnostic::warning(diagnostics::W_LAW_UNCHECKED_ACCEPTED, &msg)
+                                .with_law(&report.law_name),
+                        );
+                        warnings.push(msg);
+                    }
                     None => {
+                        diagnostics::note_error(
+                            Diagnostic::detail("E_LAW_UNCHECKED").with_law(&report.law_name),
+                        );
                         return Err(format!(
                             "[E_LAW_UNCHECKED] New law '{}' cannot be mutation-checked: {reason}.\nHint: {SUPPORTED_LAW_FORMS}\nRewrite '{}' in a supported form, or, if it truly cannot be evaluated, add '# unchecked: <why>' directly above 'law {}:' so reviewers see the exemption (it is stored in rusty-bends.lock and shown by RUSTY_BENDS_LIST_LAWS=1).",
                             report.law_name, report.law_name, report.law_name
@@ -568,15 +589,23 @@ pub fn run_mutation_checks_with_cache(
                     report.dropped_by_budget,
                     report.dropped_by_site_cap,
                 );
+                diagnostics::note_error(
+                    Diagnostic::detail("E_LAW_VACUOUS").with_law(&report.law_name),
+                );
                 return Err(format!(
                     "[E_LAW_VACUOUS] Law '{}' is vacuous: it caught 0 mutants across [{cone_str}] (survived {} mutants: {ops_str}){dropped}.\nHint: Strengthen '{}' so it fails when its target function is broken.",
                     report.law_name, report.total_mutants, report.law_name
                 ));
             } else if let Some(marker) = unchecked_marker {
-                warnings.push(format!(
+                let msg = format!(
                     "RustyBends mutate [{}]: '# unchecked: {marker}' is unnecessary; the law is mutation-checkable, so remove the marker.",
                     report.law_name
-                ));
+                );
+                diagnostics::warn(
+                    Diagnostic::warning(diagnostics::W_UNCHECKED_MARKER_UNNEEDED, &msg)
+                        .with_law(&report.law_name),
+                );
+                warnings.push(msg);
             }
         }
 
