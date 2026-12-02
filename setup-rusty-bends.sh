@@ -2149,6 +2149,8 @@ def double_is_sum(n):
         fs::write(&core, good).unwrap();
         let mut cfg = make_cfg(&root);
         cfg.diagnostics = DiagnosticsMode::Json;
+        // Without Lean, Auto would rightly record W_VERDICT_SKIPPED; keep this build warning-free.
+        cfg.verdict_mode = VerdictMode::Off;
         let diag_file = cfg.out_dir.join(diagnostics::DIAGNOSTICS_FILE);
 
         run_with_checker(&cfg, |_, _| Ok(())).expect("clean build");
