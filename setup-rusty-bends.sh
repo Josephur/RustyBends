@@ -770,6 +770,10 @@ where
     check_update_forbidden(cfg, &effective_lock_mode)?;
     if let Some(warning) = unchecked_limit_warning(&cfg.max_unchecked) {
         emit_cargo_warning(&warning);
+        diagnostics::warn(Diagnostic::warning(
+            diagnostics::W_UNCHECKED_LIMIT_INVALID,
+            &warning,
+        ));
     }
 
     if !cfg.verified_dir.exists() {
@@ -1928,6 +1932,52 @@ law area_reaches_eight:
         invalid.max_unchecked = UncheckedLimit::parse(Some("none"));
         run_with_checker(&invalid, |_, _| Ok(())).expect("unparsable limit is no limit");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diagnostics_json_records_ci_limit_errors_and_invalid_limit_warning() {
+        let root = temp_workspace("diag_ci_limits");
+        fs::write(root.join("verified/core.bend"), AREA_SRC).unwrap();
+
+        let mut invalid = make_cfg(&root);
+        invalid.diagnostics = DiagnosticsMode::Json;
+        invalid.max_unchecked = UncheckedLimit::parse(Some("two"));
+        // Twice: the second run is a cache hit and must still record the warning.
+        for _ in 0..2 {
+            run_with_checker(&invalid, |_, _| Ok(())).expect("an invalid limit is no limit");
+            let warned = read_diagnostics(&invalid)
+                .iter()
+                .filter(|r| field(r, "code") == Some(diagnostics::W_UNCHECKED_LIMIT_INVALID))
+                .inspect(|r| assert_eq!(field(r, "severity"), Some("warning")))
+                .count();
+            assert_eq!(warned, 1);
+        }
+
+        let mut forbidden = make_cfg(&root);
+        forbidden.diagnostics = DiagnosticsMode::Json;
+        forbidden.forbid_update = true;
+        forbidden.update_requested = true;
+        run_with_checker(&forbidden, |_, _| Ok(())).expect_err("update is forbidden");
+        let records = read_diagnostics(&forbidden);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(field(&records[0], "code"), Some("E_LAW_UPDATE_FORBIDDEN"));
+
+        // A fresh workspace: the marker is not in any lock yet.
+        let limit_root = temp_workspace("diag_unchecked_limit");
+        fs::write(limit_root.join("verified/core.bend"), AREA_SRC).unwrap();
+        let mut limited = make_cfg(&limit_root);
+        limited.diagnostics = DiagnosticsMode::Json;
+        limited.max_unchecked = UncheckedLimit::Max(0);
+        run_with_checker(&limited, |_, _| Ok(())).expect_err("one new marker exceeds 0");
+        let records = read_diagnostics(&limited);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(field(&records[0], "code"), Some("E_UNCHECKED_LIMIT"));
+        assert!(field(&records[0], "message")
+            .unwrap()
+            .contains("RUSTY_BENDS_MAX_UNCHECKED=0"));
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&limit_root);
     }
 
     #[test]
@@ -8228,12 +8278,15 @@ fn emit_base_builtin(
     })
 }
 
+/// Splits a one-line `match` tail (`case A{}: x case B{}: "y  z"`) into its arms,
+/// without the `case` keywords. String literals are opaque: their whitespace, brackets
+/// and any `case` inside them are kept byte for byte and never split or counted
+/// (Issue #36). Whitespace between tokens outside strings collapses to one space.
 fn split_case_arms(arms_str: &str) -> Vec<String> {
     let mut arms = Vec::new();
     let mut current = String::new();
     let mut depth = 0i32;
-    let tokens: Vec<&str> = arms_str.split_whitespace().collect();
-    for tok in tokens {
+    for tok in split_whitespace_outside_strings(arms_str) {
         if tok == "case" && depth == 0 {
             if !current.trim().is_empty() {
                 arms.push(current.trim().trim_end_matches(';').to_string());
@@ -8241,13 +8294,7 @@ fn split_case_arms(arms_str: &str) -> Vec<String> {
             }
             continue;
         }
-        for ch in tok.chars() {
-            match ch {
-                '(' | '{' | '[' => depth += 1,
-                ')' | '}' | ']' => depth -= 1,
-                _ => {}
-            }
-        }
+        depth += bracket_delta_outside_strings(tok);
         if !current.is_empty() {
             current.push(' ');
         }
@@ -8259,6 +8306,68 @@ fn split_case_arms(arms_str: &str) -> Vec<String> {
     arms
 }
 
+/// Whitespace-separated tokens of `s`, except that whitespace inside a string literal
+/// does not separate: the literal stays inside its token, byte for byte.
+fn split_whitespace_outside_strings(s: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, ch) in s.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if let Some(st) = start.take() {
+                tokens.push(&s[st..i]);
+            }
+            continue;
+        }
+        start.get_or_insert(i);
+        if ch == '"' {
+            in_string = true;
+        }
+    }
+    if let Some(st) = start {
+        tokens.push(&s[st..]);
+    }
+    tokens
+}
+
+/// Net bracket depth change of `tok` (`(`, `{`, `[` open; `)`, `}`, `]` close), not
+/// counting brackets inside string literals.
+fn bracket_delta_outside_strings(tok: &str) -> i32 {
+    let mut delta = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in tok.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' | '{' | '[' => delta += 1,
+            ')' | '}' | ']' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
 pub(crate) fn split_case_arm(arm: &str) -> Option<(&str, &str)> {
     if let Some(pair) = split_fat_arrow(arm) {
         return Some(pair);
@@ -8266,11 +8375,26 @@ pub(crate) fn split_case_arm(arm: &str) -> Option<(&str, &str)> {
     split_top_level_once(arm, ':')
 }
 
+/// The first top-level `=>` of an arm, splitting pattern from body. Brackets and `=>`
+/// inside string literals do not count (`case True{}: "a => b"` has none).
 fn split_fat_arrow(arm: &str) -> Option<(&str, &str)> {
     let mut depth = 0i32;
+    let mut in_string = false;
     let bytes = arm.as_bytes();
-    for i in 0..bytes.len().saturating_sub(1) {
-        match bytes[i] {
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\\' {
+                i += 1;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
             b'(' | b'{' | b'[' => depth += 1,
             b')' | b'}' | b']' => depth -= 1,
             b'=' if depth == 0 && bytes[i + 1] == b'>' => {
@@ -8278,6 +8402,7 @@ fn split_fat_arrow(arm: &str) -> Option<(&str, &str)> {
             }
             _ => {}
         }
+        i += 1;
     }
     None
 }
@@ -9944,6 +10069,65 @@ def dup_end():
         compile_and_run("emitter_edges_rt", &harness, &["-A", "dead_code"]);
     }
 
+    /// Issue #36: string literals in a one-line `match` keep their exact contents, even
+    /// when they hold repeated spaces, the word `case`, brackets or `=>`.
+    const INLINE_MATCH_STRINGS_SRC: &str = r#"import Base
+
+def pick_label(flag: Bool) -> String:
+  match flag: case True{}: "hello  world" case False{}: "a case (b => c)"
+
+# promise: a true flag keeps both spaces
+law label_on:
+  {pick_label(True{}) == "hello  world" : String}
+
+def label_on():
+  {==}
+
+# promise: a false flag keeps the words that look like syntax
+law label_off:
+  {pick_label(False{}) == "a case (b => c)" : String}
+
+def label_off():
+  {==}
+"#;
+
+    #[test]
+    fn inline_match_arms_keep_string_literals_exact() {
+        if let Some((ok, text)) = reference_check_only("inline_strings", INLINE_MATCH_STRINGS_SRC) {
+            assert!(ok, "reference bend must prove every fixture law:\n{text}");
+        }
+        let summary = emit_verified_rust(INLINE_MATCH_STRINGS_SRC, 2).unwrap();
+        let src = &summary.rust_source;
+        for expected in [
+            "true => String::from(\"hello  world\"),",
+            "false => String::from(\"a case (b => c)\"),",
+        ] {
+            assert!(src.contains(expected), "missing {expected:?} in:\n{src}");
+        }
+        let out = compile_and_run("inline_strings", src, &["--test", "-A", "dead_code"]);
+        for law in ["label_on", "label_off"] {
+            assert!(out.contains(&format!("law_{law} ... ok")), "{law}:\n{out}");
+        }
+    }
+
+    #[test]
+    fn case_arm_splitting_treats_string_literals_as_opaque() {
+        // Unbalanced brackets, a tab, an escaped quote and `case` inside strings.
+        let arms = split_case_arms(
+            "case A{}: \"x (  case\" case B{}: f(\"]\\\"\tcase\", 1) case C{}:   \"\"",
+        );
+        assert_eq!(
+            arms,
+            vec![
+                "A{}: \"x (  case\"",
+                "B{}: f(\"]\\\"\tcase\", 1)",
+                "C{}: \"\"",
+            ]
+        );
+        assert_eq!(split_fat_arrow("A{}: \"p => q\""), None);
+        assert_eq!(split_fat_arrow("\"(\" => x"), Some(("\"(\"", "x")));
+    }
+
     #[test]
     fn constructor_names_shared_by_two_types_are_rejected() {
         // Bend rejects this within one file; across files it reaches the flat emitter.
@@ -10555,6 +10739,15 @@ pub(crate) fn emit_pool_runtime_helpers(
     /// in time, which kills a mutant instead of skipping the case.
     fn __rb_is_step_limit(payload: &(dyn std::any::Any + Send)) -> bool {
         __rb_panic_msg(payload).contains("rusty-bends: step limit")
+    }
+
+    /// Both sides of a law's `==` have the law's one type. Pairing them through `T`
+    /// gives a bare literal on one side (`4294967295`) the other side's type even where
+    /// the pair is never compared (the mutation checker's first `match` only counts
+    /// it); a plain tuple there lets the literal fall back to `i32`, which fails to
+    /// compile for values past `i32::MAX`.
+    fn __rb_pair<T>(lhs: T, rhs: T) -> (T, T) {
+        (lhs, rhs)
     }
 "#,
     );
@@ -11537,7 +11730,7 @@ pub(crate) fn emit_eval_law_checker(
         hyp_checks.push_str(&format!("if ({hl}) != ({hr}) {{ return None; }} "));
     }
     let eval_expr = format!(
-        "std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{ __rb_reset_steps(); {hyp_checks}Some(({lhs_rs}, {rhs_rs})) }}))"
+        "std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{ __rb_reset_steps(); {hyp_checks}Some(__rb_pair({lhs_rs}, {rhs_rs})) }}))"
     );
 
     let mut s = String::new();
@@ -15268,6 +15461,11 @@ fn mutate_bool_ops(body: &str, protected: &[(usize, usize)]) -> Vec<(String, Str
 /// `k - 1`. `Nat` literals (`7n`), floats (`1.5`), quantities (`&2`, `*1`), digits
 /// inside names, and string contents are left alone. Returns the mutants and how many
 /// literal sites past the per-function cap were dropped.
+///
+/// Bend reads a bare `NUMBER` as `U32` (`NUMBER n` is `Nat`), so every mutant must stay
+/// within `0..=u32::MAX`: `4294967295` gets only `-> 4294967294`, because
+/// `4294967296` would not compile (Issue #35). Digit runs too large for a `U32` are
+/// not literal sites at all, so no `k + 1` can overflow either.
 fn mutate_int_lit(body: &str, protected: &[(usize, usize)]) -> (Vec<(String, String)>, usize) {
     let mut out = Vec::new();
     let bytes = body.as_bytes();
@@ -15307,7 +15505,8 @@ fn mutate_int_lit(body: &str, protected: &[(usize, usize)]) -> (Vec<(String, Str
         if !standalone || in_protected(start, protected) {
             continue;
         }
-        let Ok(k) = body[start..i].parse::<u64>() else {
+        // Only literals a `U32` can hold are sites; anything wider is not valid Bend.
+        let Ok(k) = body[start..i].parse::<u32>() else {
             continue;
         };
         sites += 1;
@@ -15316,8 +15515,11 @@ fn mutate_int_lit(body: &str, protected: &[(usize, usize)]) -> (Vec<(String, Str
             continue;
         }
         let lit = &body[start..i];
-        let up = (k + 1).to_string();
-        out.push((replace_span(body, start, i, &up), format!("{lit} -> {up}")));
+        // `checked_add` skips the one value (`u32::MAX`) whose successor has no `U32`.
+        if let Some(up) = k.checked_add(1) {
+            let up = up.to_string();
+            out.push((replace_span(body, start, i, &up), format!("{lit} -> {up}")));
+        }
         if k > 0 {
             let down = (k - 1).to_string();
             out.push((
@@ -17386,6 +17588,32 @@ def scale_one():
   {==}
 "#;
 
+    /// Issue #35: a `U32` literal at the type's maximum. Its `k + 1` mutant would not
+    /// compile, so only `k - 1` may be generated.
+    const MUT_FIXTURE_U32_MAX: &str = r#"import Base
+
+def max_u32_limit(flag: Bool) -> U32:
+  match flag:
+    case True{}:
+      4294967295
+    case False{}:
+      1
+
+# promise: a true flag gives the largest U32
+law max_u32_on:
+  {max_u32_limit(True{}) == 4294967295 : U32}
+
+def max_u32_on():
+  {==}
+
+# promise: a false flag gives one
+law max_u32_off:
+  {max_u32_limit(False{}) == 1 : U32}
+
+def max_u32_off():
+  {==}
+"#;
+
     const MUT_FIXTURE_M6: &str = r#"import Base
 
 def keep_flag(+b: Bool, +n: Nat) -> Nat:
@@ -17434,6 +17662,7 @@ def twice_three():
             ("shifts", MUT_FIXTURE_M5),
             ("rebound_bool", MUT_FIXTURE_M6),
             ("bend2_let", MUT_FIXTURE_LET2),
+            ("u32_max", MUT_FIXTURE_U32_MAX),
         ] {
             let dir = tmp_dir(tag);
             let core = dir.join("core.bend");
@@ -17472,6 +17701,28 @@ def twice_three():
             }
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn int_lit_mutants_stay_within_u32() {
+        // Issue #35: `u32::MAX + 1` is no `U32`, and a digit run wider than a `U32` is
+        // no Bend literal, so neither may yield a mutant (or overflow while trying).
+        let body = "(a + 4294967295 : U32) 18446744073709551615 99999999999999999999 4294967294";
+        let (lits, dropped) = mutate_int_lit(body, &[]);
+        let descs: Vec<&str> = lits.iter().map(|(_, d)| d.as_str()).collect();
+        assert_eq!(
+            descs,
+            vec![
+                "4294967295 -> 4294967294",
+                "4294967294 -> 4294967295",
+                "4294967294 -> 4294967293"
+            ]
+        );
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            lits[0].0,
+            "(a + 4294967294 : U32) 18446744073709551615 99999999999999999999 4294967294"
+        );
     }
 
     fn mutant_descriptions(src: &str) -> Vec<String> {
@@ -20145,6 +20396,8 @@ pub const W_LAW_PROMISE_ADDED: &str = "W_LAW_PROMISE_ADDED";
 pub const W_LAW_UNCHECKED_ACCEPTED: &str = "W_LAW_UNCHECKED_ACCEPTED";
 /// A law carries an `# unchecked:` marker although it is mutation-checkable.
 pub const W_UNCHECKED_MARKER_UNNEEDED: &str = "W_UNCHECKED_MARKER_UNNEEDED";
+/// `RUSTY_BENDS_MAX_UNCHECKED` is not a whole number, so no limit applies.
+pub const W_UNCHECKED_LIMIT_INVALID: &str = "W_UNCHECKED_LIMIT_INVALID";
 
 /// Whether a build writes machine-readable diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

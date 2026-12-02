@@ -211,6 +211,7 @@ Warning codes:
 | `W_LAW_PROMISE_ADDED` | A locked law gained a `# promise:` comment. |
 | `W_LAW_UNCHECKED_ACCEPTED` | A law that cannot be mutation-checked was accepted by its `# unchecked:` marker. |
 | `W_UNCHECKED_MARKER_UNNEEDED` | A law carries an `# unchecked:` marker although it can be mutation-checked. |
+| `W_UNCHECKED_LIMIT_INVALID` | `RUSTY_BENDS_MAX_UNCHECKED` is not a whole number, so no limit applies. |
 
 A warning that carries an `E_` code in its text keeps it (`E_MUTANT_BUILD` for a locked law's
 mutants that do not compile). Listings requested with `RUSTY_BENDS_LIST_*` or

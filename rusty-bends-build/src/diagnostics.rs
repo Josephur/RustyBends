@@ -43,6 +43,8 @@ pub const W_LAW_PROMISE_ADDED: &str = "W_LAW_PROMISE_ADDED";
 pub const W_LAW_UNCHECKED_ACCEPTED: &str = "W_LAW_UNCHECKED_ACCEPTED";
 /// A law carries an `# unchecked:` marker although it is mutation-checkable.
 pub const W_UNCHECKED_MARKER_UNNEEDED: &str = "W_UNCHECKED_MARKER_UNNEEDED";
+/// `RUSTY_BENDS_MAX_UNCHECKED` is not a whole number, so no limit applies.
+pub const W_UNCHECKED_LIMIT_INVALID: &str = "W_UNCHECKED_LIMIT_INVALID";
 
 /// Whether a build writes machine-readable diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

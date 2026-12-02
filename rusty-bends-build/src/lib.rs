@@ -643,6 +643,10 @@ where
     check_update_forbidden(cfg, &effective_lock_mode)?;
     if let Some(warning) = unchecked_limit_warning(&cfg.max_unchecked) {
         emit_cargo_warning(&warning);
+        diagnostics::warn(Diagnostic::warning(
+            diagnostics::W_UNCHECKED_LIMIT_INVALID,
+            &warning,
+        ));
     }
 
     if !cfg.verified_dir.exists() {
@@ -1801,6 +1805,52 @@ law area_reaches_eight:
         invalid.max_unchecked = UncheckedLimit::parse(Some("none"));
         run_with_checker(&invalid, |_, _| Ok(())).expect("unparsable limit is no limit");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diagnostics_json_records_ci_limit_errors_and_invalid_limit_warning() {
+        let root = temp_workspace("diag_ci_limits");
+        fs::write(root.join("verified/core.bend"), AREA_SRC).unwrap();
+
+        let mut invalid = make_cfg(&root);
+        invalid.diagnostics = DiagnosticsMode::Json;
+        invalid.max_unchecked = UncheckedLimit::parse(Some("two"));
+        // Twice: the second run is a cache hit and must still record the warning.
+        for _ in 0..2 {
+            run_with_checker(&invalid, |_, _| Ok(())).expect("an invalid limit is no limit");
+            let warned = read_diagnostics(&invalid)
+                .iter()
+                .filter(|r| field(r, "code") == Some(diagnostics::W_UNCHECKED_LIMIT_INVALID))
+                .inspect(|r| assert_eq!(field(r, "severity"), Some("warning")))
+                .count();
+            assert_eq!(warned, 1);
+        }
+
+        let mut forbidden = make_cfg(&root);
+        forbidden.diagnostics = DiagnosticsMode::Json;
+        forbidden.forbid_update = true;
+        forbidden.update_requested = true;
+        run_with_checker(&forbidden, |_, _| Ok(())).expect_err("update is forbidden");
+        let records = read_diagnostics(&forbidden);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(field(&records[0], "code"), Some("E_LAW_UPDATE_FORBIDDEN"));
+
+        // A fresh workspace: the marker is not in any lock yet.
+        let limit_root = temp_workspace("diag_unchecked_limit");
+        fs::write(limit_root.join("verified/core.bend"), AREA_SRC).unwrap();
+        let mut limited = make_cfg(&limit_root);
+        limited.diagnostics = DiagnosticsMode::Json;
+        limited.max_unchecked = UncheckedLimit::Max(0);
+        run_with_checker(&limited, |_, _| Ok(())).expect_err("one new marker exceeds 0");
+        let records = read_diagnostics(&limited);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(field(&records[0], "code"), Some("E_UNCHECKED_LIMIT"));
+        assert!(field(&records[0], "message")
+            .unwrap()
+            .contains("RUSTY_BENDS_MAX_UNCHECKED=0"));
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&limit_root);
     }
 
     #[test]
